@@ -689,6 +689,10 @@ def _backup(store: plastic_plugin.NoteStore) -> Path:
     return store.path.with_name("note.md.bak")
 
 
+def _precompact(store: plastic_plugin.NoteStore) -> Path:
+    return store.path.with_name("note.md.precompact")
+
+
 async def _call_and_wait(plugin: plastic_plugin.PlasticMemoryPlugin, call) -> dict[str, str]:
     """调用工具，并等它留下的后台任务（整理、压缩）做完。"""
     import asyncio
@@ -700,7 +704,7 @@ async def _call_and_wait(plugin: plastic_plugin.PlasticMemoryPlugin, call) -> di
 
 
 def test_compact_keeps_the_note_before_it() -> None:
-    """压缩结果换掉整份演化指令之前，原样留成一份 .bak，只留一代。"""
+    """压缩结果换掉整份演化指令之前，原样留成一份 .precompact，只留一代；.bak 不归压缩管。"""
     import asyncio
 
     p, _ = _plugin_with_llm("旧" * 200 + "\n", ["新" * 90, "更新" * 45])
@@ -708,28 +712,29 @@ def test_compact_keeps_the_note_before_it() -> None:
     store = p._global_store
     asyncio.run(p.compact_instructions())
     assert store.read() == "新" * 90 + "\n"
-    assert _backup(store).read_text(encoding="utf-8") == "旧" * 200 + "\n"
+    assert _precompact(store).read_text(encoding="utf-8") == "旧" * 200 + "\n"
 
     store.write("又长了" * 50 + "\n")
     asyncio.run(p.compact_instructions())
     assert store.read() == "更新" * 45 + "\n"
-    assert _backup(store).read_text(encoding="utf-8") == "又长了" * 50 + "\n"
+    assert _precompact(store).read_text(encoding="utf-8") == "又长了" * 50 + "\n"
+    assert not _backup(store).exists()
     print("ok: compact keeps the note before it")
 
 
 def test_absurdly_short_compact_answer_does_not_count() -> None:
-    """拒答或一句「已完成」不是压缩结果：演化指令和上一份 .bak 都不动，日志里有一行。"""
+    """拒答或一句「已完成」不是压缩结果：演化指令和上一份 .precompact 都不动，日志里有一行。"""
     import asyncio
 
     note = "记住小猫的名字。" * 200
     p, _ = _plugin_with_llm(note, ["抱歉，我无法处理这个请求。"])
     p._size_limit = 1000
     store = p._global_store
-    _backup(store).write_text("上一份\n", encoding="utf-8")
+    _precompact(store).write_text("上一份\n", encoding="utf-8")
     with _captured_log() as lines:
         asyncio.run(p.compact_instructions())
     assert store.read() == note
-    assert _backup(store).read_text(encoding="utf-8") == "上一份\n"
+    assert _precompact(store).read_text(encoding="utf-8") == "上一份\n"
     assert any("不算压缩结果" in line for line in lines)
     print("ok: absurdly short compact answer does not count")
 
@@ -744,6 +749,50 @@ def test_rewrite_keeps_the_note_before_it() -> None:
     assert len(requests) == 1 and store.read() == "已完成。\n"
     assert _backup(store).read_text(encoding="utf-8") == "积累了很久的记忆\n"
     print("ok: rewrite keeps the note before it")
+
+
+def test_rewrite_over_the_limit_keeps_the_note_before_it() -> None:
+    """超限的覆盖：整理关着、先于压缩、晚于压缩、自己也超限，.bak 都是覆盖之前的那份。"""
+    import asyncio
+
+    old = "积累了很久的记忆\n"
+    new = "新" * 300
+    compacted = "紧" * 60
+
+    async def rewrite(polish: str | None, polish_last: bool) -> plastic_plugin.NoteStore:
+        p, _ = _plugin_with_llm(old, [])
+        p._size_limit = 100
+        p._llm_rewrite_writes = polish is not None
+        store = p._global_store
+
+        async def generate(**kwargs: object) -> dict[str, object]:
+            if "原始工具参数" not in str(kwargs["prompt"]):
+                return {"success": True, "response": compacted}
+            for _ in range(1000):  # polish_last：等压缩先写完
+                if not polish_last or store.read() != new + "\n":
+                    break
+                await asyncio.sleep(0)
+            return {"success": True, "response": polish}
+
+        p.ctx.llm.generate = generate
+        await _call_and_wait(p, p.rewrite_instruction(content=new))
+        return store
+
+    # (整理的回答, 整理是否晚于压缩, 最后的演化指令, 压缩前的那份)
+    for polish, polish_last, final, replaced in (
+        (None, False, compacted, new),
+        ("整" * 80, False, "整" * 80, None),
+        ("整" * 80, True, compacted, new),
+        ("整" * 200, False, compacted, "整" * 200),
+    ):
+        store = asyncio.run(rewrite(polish, polish_last))
+        assert store.read() == final + "\n"
+        assert _backup(store).read_text(encoding="utf-8") == old
+        if replaced is None:
+            assert not _precompact(store).exists()
+        else:
+            assert _precompact(store).read_text(encoding="utf-8") == replaced + "\n"
+    print("ok: rewrite over the limit keeps the note before it")
 
 
 def _set_chat_folder(plugin: plastic_plugin.PlasticMemoryPlugin, folder: str) -> None:
@@ -838,6 +887,7 @@ def main() -> None:
     test_compact_keeps_the_note_before_it()
     test_absurdly_short_compact_answer_does_not_count()
     test_rewrite_keeps_the_note_before_it()
+    test_rewrite_over_the_limit_keeps_the_note_before_it()
     test_failed_write_keeps_note()
     test_undecodable_note_is_read_and_kept()
     test_instruction_write_feedback()

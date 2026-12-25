@@ -147,7 +147,7 @@ COMPACT_LENGTH_RETRY_RATIO = 0.8
 # 低于 size_limit 这一比例的返回不算压缩结果（拒答、一句「已完成」），演化指令保持原样。
 # 提示词要的是「压到 size_limit 以内并尽量保留关键信息」，剩不到一成就是把九成以上丢了；
 # 拒答按几十到两百字估，默认两档上限的一成是 409 与 819 字符，拦得住。
-# 不取更高：误收有 .bak 可以找回，误拒则会让演化指令一直压不下去。
+# 不取更高：误收有 .precompact 可以找回，误拒则会让演化指令一直压不下去。
 COMPACT_MIN_RATIO = 0.1
 
 # Host 若将来暴露 finish_reason，这些值表示输出因长度/ token 上限被截断。
@@ -566,10 +566,10 @@ class NoteStore:
             shutil.copymode(self.path, temp_path)
         _move_into_place(temp_path, self.path)
 
-    def replace_all(self, content: str) -> None:
-        """整份替换。换之前的样子留成 ``<文件名>.bak``，只留一代；原本是空的就不留。"""
+    def replace_all(self, content: str, suffix: str = ".bak") -> None:
+        """整份替换。换之前的样子留成 ``<文件名><suffix>``，只留一代；原本是空的就不留。"""
         if self.read().strip():
-            _copy_into_place(self.path, self.path.with_name(f"{self.path.name}.bak"))
+            _copy_into_place(self.path, self.path.with_name(f"{self.path.name}{suffix}"))
         self.write(content)
 
     def char_count(self) -> int:
@@ -1998,7 +1998,8 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             if current == snapshot:
                 if best == snapshot:
                     return len(snapshot)  # 没有可用的压缩结果，原因已记在日志里
-                store.replace_all(best)
+                # 另起一个名字：超限的覆盖随即触发压缩，用 .bak 会顶掉覆盖之前的那份
+                store.replace_all(best, ".precompact")
                 self.ctx.logger.info(
                     "%s演化指令压缩完成，当前 %d 字符（上限 %d）",
                     scope_label,
