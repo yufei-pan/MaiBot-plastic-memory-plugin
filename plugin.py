@@ -1847,9 +1847,15 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             return {"content": error}
 
         try:
+            before = len(store.read())
             count = await self._compact(store, size_limit, scope_label)
         except NoteStoreReadError as exc:
             return {"content": str(exc)}
+        if count > size_limit:
+            outcome = f"只压短了一些（原 {before} 字符）" if count < before else "没有压成，内容未改动"
+            return {
+                "content": f"{scope_label}演化指令{outcome}。当前 {count} 字符，仍超过上限 {size_limit}。"
+            }
         free = max(0, size_limit - count)
         return {
             "content": (

@@ -739,6 +739,18 @@ def test_absurdly_short_compact_answer_does_not_count() -> None:
     print("ok: absurdly short compact answer does not count")
 
 
+def test_compact_says_when_the_note_is_still_over_the_limit() -> None:
+    """压完仍超限时不能只说「压缩完成」：要说清是没压动，还是只压短了一些。"""
+    import asyncio
+
+    for answer, said in (("抱歉，我无法处理这个请求。", "内容未改动"), ("短" * 1500, "只压短了一些")):
+        p, _ = _plugin_with_llm("记" * 2000, [answer])
+        p._size_limit = 1000
+        message = asyncio.run(p.compact_instructions())["content"]
+        assert said in message and "仍超过上限" in message and "压缩完成" not in message, message
+    print("ok: compact says when the note is still over the limit")
+
+
 def test_rewrite_keeps_the_note_before_it() -> None:
     """覆盖连同随后的整理算一次替换：.bak 是覆盖之前的那份，整理不会把它顶掉。"""
     import asyncio
@@ -941,6 +953,7 @@ def main() -> None:
     test_unreachable_note_is_a_read_error()
     test_compact_keeps_the_note_before_it()
     test_absurdly_short_compact_answer_does_not_count()
+    test_compact_says_when_the_note_is_still_over_the_limit()
     test_rewrite_keeps_the_note_before_it()
     test_rewrite_over_the_limit_keeps_the_note_before_it()
     test_absurdly_short_polish_answer_does_not_count()
