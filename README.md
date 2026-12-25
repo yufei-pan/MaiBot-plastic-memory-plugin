@@ -28,7 +28,10 @@ MaiBot 的记忆系统没法让麦麦在运行时反向改写自身——写一�
 > 从 v0.3.0 起 `llm_rewrite_writes` 默认 `true`。若你希望 planner 写入内容原样落盘（不经 LLM 整理），请在 `config.toml` 中显式设置 `llm_rewrite_writes = false`。
 
 **自动压缩**  
-演化指令超过字符上限时，会调用 **replyer** 模型按麦麦的人格与表达风格压缩重写。超限时 `append_instruction` / `rewrite_instruction` 会在后台异步触发压缩；也可以主动调用 `compact_instructions` 同步等待结果。
+演化指令超过字符上限时，会调用 **replyer** 模型按麦麦的人格与表达风格压缩重写。超限时 `append_instruction` / `rewrite_instruction` 会在后台异步触发压缩；也可以主动调用 `compact_instructions` 同步等待结果。返回的内容不到上限的 10%（拒答、一句「已完成」）时不算压缩结果，演化指令保持原样，日志里会有一行。
+
+**换掉之前先留一份**  
+压缩或 `rewrite_instruction` 换掉整份演化指令之前，原来的那份会留在旁边，名为 `<文件名>.bak`（如 `my_memory.md.bak`），只留最近一代。覆盖与它随后的后台整理算同一次替换，`.bak` 是覆盖之前的内容。
 
 > [!TIP]
 > 演化指令建议用 Markdown 书写（标题、列表等），工具提示里也会这样引导，但插件不强制校验格式。
@@ -84,7 +87,7 @@ MaiBot 的记忆系统没法让麦麦在运行时反向改写自身——写一�
 ```toml
 [plugin]
 enabled = true
-config_version = "1.4.0"
+config_version = "1.6.0"
 ```
 
 **`enabled`** — 是否启用插件  
@@ -134,7 +137,7 @@ max_rewrite_attempts = 3
 **`size_limit`** — 全局演化指令字符上限（按字符计，非字节）。默认 `8192`  
 **`note_file`** — 全局自我演化接口存储路径；相对路径基于插件目录。默认 `my_memory.md`  
 **`per_chat_size_limit`** — 本聊天流演化指令字符上限。默认 `4096`  
-**`per_chat_note_folder`** — 本聊天流自我演化接口目录；每流一个 `<stream_id>.md`。默认 `chat_notes`
+**`per_chat_note_folder`** — 本聊天流自我演化接口目录；每流一个 `<stream_id>.md`。默认 `chat_notes`。改成别的目录后，默认目录里已有的演化指令会在对应聊天流第一次用到时搬过去；两边都有时使用你配置的目录，另一份原样留着，日志里会写明
 
 #### 注入
 
@@ -206,6 +209,14 @@ compact_max_tokens = 0   # 默认：初始 max_tokens = size_limit × 8，最多
 - 本聊天流：`chat_notes/` 下，每个聊天流一个文件
 
 以上文件已在 `.gitignore` 中，不会进版本库。
+
+> **演化指令被改坏了，怎么找回？**
+
+把旁边的 `<文件名>.bak` 复制回原名即可，下一次请求就会用上，无需重启。它只留一代，下一次压缩或覆盖会换掉它。
+
+> **旁边多了一个 `.broken-…` 文件？**
+
+演化指令文件不是有效的 UTF-8（例如用别的编码保存过）。插件照样读取，读不出的字节显示为 `�`，原文件原样留在这个 `.broken-…` 里。把它转成 UTF-8 编码存回原名即可恢复，之后可以删掉它。
 
 > **全局和本聊天流自我演化接口有什么区别？**
 
