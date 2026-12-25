@@ -140,6 +140,12 @@ MAX_COMPACT_LENGTH_RETRIES = 3
 # 若返回演化指令字符数低于 size_limit 的这一比例，视为可能被长度截断并触发翻倍重试。
 COMPACT_LENGTH_RETRY_RATIO = 0.8
 
+# 低于 size_limit 这一比例的返回不算压缩结果（拒答、一句「已完成」），演化指令保持原样。
+# 提示词要的是「压到 size_limit 以内并尽量保留关键信息」，剩不到一成就是把九成以上丢了；
+# 拒答按几十到两百字估，默认两档上限的一成是 409 与 819 字符，拦得住。
+# 不取更高：误收有 .bak 可以找回，误拒则会让演化指令一直压不下去。
+COMPACT_MIN_RATIO = 0.1
+
 # Host 若将来暴露 finish_reason，这些值表示输出因长度/ token 上限被截断。
 _LENGTH_FINISH_REASONS = frozenset(
     {
@@ -566,6 +572,12 @@ class NoteStore:
         if self.path.exists():
             shutil.copymode(self.path, temp_path)
         _move_into_place(temp_path, self.path)
+
+    def replace_all(self, content: str) -> None:
+        """整份替换。换之前的样子留成 ``<文件名>.bak``，只留一代；原本是空的就不留。"""
+        if self.read().strip():
+            _copy_into_place(self.path, self.path.with_name(f"{self.path.name}.bak"))
+        self.write(content)
 
     def char_count(self) -> int:
         """返回当前演化指令的字符数。"""
@@ -1619,6 +1631,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 )
                 return
             if rewrite_mode:
+                # 覆盖与它的整理是同一次替换：.bak 已在覆盖时留好，这里再留就把它顶掉了
                 final = polished
             else:
                 segment_index = current.find(raw_written)
@@ -1776,14 +1789,13 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             return {"content": self._empty_write_error("rewrite_instruction", rewrite=True)}
 
         async with store.lock:
-            try:
-                store.read()
-            except NoteStoreReadError as exc:
-                return {"content": str(exc)}
             new_content = resolved
             if new_content and not new_content.endswith("\n"):
                 new_content += "\n"
-            store.write(new_content)
+            try:
+                store.replace_all(new_content)
+            except NoteStoreReadError as exc:
+                return {"content": str(exc)}
             written_snapshot = new_content
             used = len(new_content)
 
@@ -1915,7 +1927,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         return result
 
     async def _compact_content_with_llm(self, content: str, size_limit: int, scope_label: str) -> str:
-        """在锁外对快照内容执行 LLM 压缩，返回压缩结果（不写入存储）。"""
+        """在锁外对快照内容执行 LLM 压缩，返回压缩结果（不写入存储）；没有可用的结果时原样返回。"""
         nickname = await self.ctx.config.get("bot.nickname", "麦麦") or "麦麦"
         personality = await self.ctx.config.get("personality.personality", "") or ""
         reply_style = await self.ctx.config.get("personality.reply_style", "") or ""
@@ -1929,6 +1941,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 size_limit,
             )
 
+        min_chars = max(1, int(size_limit * COMPACT_MIN_RATIO))
         best = content
         working = content
         for attempt in range(1, self._max_compact_attempts + 1):
@@ -1953,16 +1966,18 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 break
 
             new_content = _extract_compact_response(result)
-            if not new_content:
+            if len(new_content) < min_chars:
                 self.ctx.logger.warning(
-                    "%s演化指令压缩第 %d 次返回空内容，停止压缩",
+                    "%s演化指令压缩第 %d 次只返回 %d 字符（低于 %d），不算压缩结果，停止压缩",
                     scope_label,
                     attempt,
+                    len(new_content),
+                    min_chars,
                 )
                 break
 
             if len(new_content) < len(best):
-                best = new_content
+                best = new_content + "\n"
             working = new_content
 
             if len(new_content) <= size_limit:
@@ -1976,8 +1991,6 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 size_limit,
             )
 
-        if best and not best.endswith("\n"):
-            best += "\n"
         return best
 
     async def _compact(self, store: NoteStore, size_limit: int, scope_label: str) -> int:
@@ -1993,7 +2006,9 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             current = store.read()
 
             if current == snapshot:
-                store.write(best)
+                if best == snapshot:
+                    return len(snapshot)  # 没有可用的压缩结果，原因已记在日志里
+                store.replace_all(best)
                 self.ctx.logger.info(
                     "%s演化指令压缩完成，当前 %d 字符（上限 %d）",
                     scope_label,

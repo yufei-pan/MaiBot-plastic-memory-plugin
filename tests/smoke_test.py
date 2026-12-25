@@ -634,8 +634,100 @@ def test_undecodable_note_is_read_and_kept() -> None:
     print("ok: undecodable note is read and kept")
 
 
+def _plugin_with_llm(note: str, answers: list[str]):
+    """带一份全局演化指令的插件；LLM 依次给出 ``answers``，用完后重复最后一个。"""
+    from types import SimpleNamespace
+
+    requests: list[dict[str, object]] = []
+
+    async def generate(**kwargs: object) -> dict[str, object]:
+        requests.append(dict(kwargs))
+        return {"success": True, "response": answers[min(len(requests), len(answers)) - 1]}
+
+    async def get_available_models() -> list[str]:
+        return ["replyer"]
+
+    async def config_get(_key: str, default: object = None) -> object:
+        return default
+
+    inst = plastic_plugin.PlasticMemoryPlugin()
+    inst._set_context(
+        SimpleNamespace(
+            logger=logging.getLogger("plugin.com.0-hz.plastic-memory"),
+            config=SimpleNamespace(get=config_get),
+            llm=SimpleNamespace(generate=generate, get_available_models=get_available_models),
+        )
+    )
+    inst._global_store = plastic_plugin.NoteStore(_note_file(note.encode("utf-8")))
+    return inst, requests
+
+
+def _backup(store: plastic_plugin.NoteStore) -> Path:
+    return store.path.with_name("note.md.bak")
+
+
+async def _call_and_wait(plugin: plastic_plugin.PlasticMemoryPlugin, call) -> dict[str, str]:
+    """调用工具，并等它留下的后台任务（整理、压缩）做完。"""
+    import asyncio
+
+    result = await call
+    while plugin._pending:
+        await asyncio.gather(*plugin._pending)
+    return result
+
+
+def test_compact_keeps_the_note_before_it() -> None:
+    """压缩结果换掉整份演化指令之前，原样留成一份 .bak，只留一代。"""
+    import asyncio
+
+    p, _ = _plugin_with_llm("旧" * 200 + "\n", ["新" * 90, "更新" * 45])
+    p._size_limit = 100
+    store = p._global_store
+    asyncio.run(p.compact_instructions())
+    assert store.read() == "新" * 90 + "\n"
+    assert _backup(store).read_text(encoding="utf-8") == "旧" * 200 + "\n"
+
+    store.write("又长了" * 50 + "\n")
+    asyncio.run(p.compact_instructions())
+    assert store.read() == "更新" * 45 + "\n"
+    assert _backup(store).read_text(encoding="utf-8") == "又长了" * 50 + "\n"
+    print("ok: compact keeps the note before it")
+
+
+def test_absurdly_short_compact_answer_does_not_count() -> None:
+    """拒答或一句「已完成」不是压缩结果：演化指令和上一份 .bak 都不动，日志里有一行。"""
+    import asyncio
+
+    note = "记住小猫的名字。" * 200
+    p, _ = _plugin_with_llm(note, ["抱歉，我无法处理这个请求。"])
+    p._size_limit = 1000
+    store = p._global_store
+    _backup(store).write_text("上一份\n", encoding="utf-8")
+    with _captured_log() as lines:
+        asyncio.run(p.compact_instructions())
+    assert store.read() == note
+    assert _backup(store).read_text(encoding="utf-8") == "上一份\n"
+    assert any("不算压缩结果" in line for line in lines)
+    print("ok: absurdly short compact answer does not count")
+
+
+def test_rewrite_keeps_the_note_before_it() -> None:
+    """覆盖连同随后的整理算一次替换：.bak 是覆盖之前的那份，整理不会把它顶掉。"""
+    import asyncio
+
+    p, requests = _plugin_with_llm("积累了很久的记忆\n", ["已完成。"])
+    asyncio.run(_call_and_wait(p, p.rewrite_instruction(content="只剩这一句")))
+    store = p._global_store
+    assert len(requests) == 1 and store.read() == "已完成。\n"
+    assert _backup(store).read_text(encoding="utf-8") == "积累了很久的记忆\n"
+    print("ok: rewrite keeps the note before it")
+
+
 def main() -> None:
     test_plugin_importable()
+    test_compact_keeps_the_note_before_it()
+    test_absurdly_short_compact_answer_does_not_count()
+    test_rewrite_keeps_the_note_before_it()
     test_failed_write_keeps_note()
     test_undecodable_note_is_read_and_kept()
     test_instruction_write_feedback()
