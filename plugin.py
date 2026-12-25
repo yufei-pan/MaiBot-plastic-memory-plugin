@@ -10,6 +10,8 @@
 
 import asyncio
 import hashlib
+import logging
+import os
 import re
 import shutil
 import tomllib
@@ -26,6 +28,7 @@ from maibot_sdk.config import validate_plugin_config
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 from pydantic import model_validator
 
+_logger = logging.getLogger("plugin.com.0-hz.plastic-memory")  # 与 ctx.logger 是同一个
 
 # 1.3.0 及更早版本的内置注入模板（用于识别「仍为旧默认」的配置，运行时跟随新默认）。
 _LEGACY_INJECTION_TEMPLATE = """以下便利贴是你（{nickname}）自己写给自己的备忘，每次请求都会注入在系统提示词之后，相当于一份你可随时自行修改的二级指令——写在这里的内容会持续影响你之后的思考与回复，请把它当作给自己的长期指令来对待与维护。可用 append_note、rewrite_note、compact_notes 维护（参数 scope 默认 global 记全局，stream 记本聊天流）。
@@ -491,6 +494,24 @@ def _is_rpc_timeout(exc: BaseException) -> bool:
     return "E_TIMEOUT" in message or "超时" in message
 
 
+def _temp_path(path: Path) -> Path:
+    return path.with_name(f"{path.name}.tmp")
+
+
+def _move_into_place(temp_path: Path, path: Path) -> None:
+    """先落盘再改名：磁盘写满、断电或进程被杀时，``path`` 只会是旧的或新的，不会是空的或半截。"""
+    with temp_path.open("rb+") as file:
+        os.fsync(file.fileno())
+    os.replace(temp_path, path)
+
+
+def _copy_into_place(source: Path, path: Path) -> None:
+    """复制文件（含权限），``path`` 处不会出现半截的副本。"""
+    temp_path = _temp_path(path)
+    shutil.copy2(source, temp_path)
+    _move_into_place(temp_path, path)
+
+
 class NoteStore:
     """演化指令文件的读写封装。
 
@@ -505,20 +526,46 @@ class NoteStore:
     def read(self) -> str:
         """读取演化指令内容；文件不存在时返回空字符串。
 
+        不是有效 UTF-8 的文件（手工编辑时存成了别的编码、旧版写到一半被打断）照样读：
+        读不出的字节换成 �，文件原样另存一份，下一次写入就盖不掉它。
+
         Raises:
             NoteStoreReadError: 文件存在但读取失败（权限、I/O 错误等）。
         """
         if not self.path.exists():
             return ""
         try:
-            return self.path.read_text(encoding="utf-8")
+            try:
+                return self.path.read_text(encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                self._keep_undecodable(exc)
+                return self.path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             raise NoteStoreReadError(f"读取演化指令失败（{self.path}）: {exc}") from exc
 
+    def _keep_undecodable(self, error: UnicodeDecodeError) -> None:
+        """把读不出的文件原样留在旁边。名字取自内容：同一份只留一次，日志也只记一次。"""
+        digest = hashlib.sha256(self.path.read_bytes()).hexdigest()[:8]
+        kept = self.path.with_name(f"{self.path.name}.broken-{digest}")
+        if kept.exists():
+            return
+        _copy_into_place(self.path, kept)
+        _logger.warning(
+            "%s 不是有效的 UTF-8（%s），读不出的字节显示为 �。原文件另存为 %s，"
+            "可用它修好后以 UTF-8 编码存回原名",
+            self.path,
+            error,
+            kept.name,
+        )
+
     def write(self, content: str) -> None:
-        """以 UTF-8 写入（覆盖）演化指令内容。"""
+        """以 UTF-8 写入（覆盖）演化指令内容；中途失败时文件还是原来的样子。"""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(content, encoding="utf-8")
+        temp_path = _temp_path(self.path)
+        temp_path.write_text(content, encoding="utf-8")
+        if self.path.exists():
+            shutil.copymode(self.path, temp_path)
+        _move_into_place(temp_path, self.path)
 
     def char_count(self) -> int:
         """返回当前演化指令的字符数。"""

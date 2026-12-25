@@ -5,8 +5,8 @@ __pycache__/
 .venv/
 venv/
 
-# 运行期生成的便利贴笔记（不应进入版本库）
-my_memory.md
+# 运行期生成的便利贴笔记及其副本（不应进入版本库）
+my_memory.md*
 chat_notes/
 
 # 编辑器/系统

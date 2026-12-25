@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
 import shutil
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
@@ -49,6 +52,20 @@ def _has_extra_config_keys(existing_config: object, latest_config: object) -> bo
         if _has_extra_config_keys(existing_value, latest_config[key]):
             return True
     return False
+
+
+@contextmanager
+def _captured_log() -> Iterator[list[str]]:
+    """收集插件写进日志的行。"""
+    lines: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(record.getMessage())
+    logger = logging.getLogger("plugin.com.0-hz.plastic-memory")
+    logger.addHandler(handler)
+    try:
+        yield lines
+    finally:
+        logger.removeHandler(handler)
 
 
 def test_legacy_runtime_default_follows_code_not_file() -> None:
@@ -572,8 +589,55 @@ def test_instruction_write_feedback() -> None:
     assert "追加的一段" in p._global_store.read()
 
 
+def _note_file(content: bytes = "记住小猫的名字\n".encode("utf-8")) -> Path:
+    import tempfile
+
+    path = Path(tempfile.mkdtemp(prefix="pm-note-")) / "note.md"
+    path.write_bytes(content)
+    return path
+
+
+def test_failed_write_keeps_note() -> None:
+    """写到一半失败时，演化指令必须还是原来的样子；写成功时文件权限不变。"""
+    import pytest
+
+    path = _note_file()
+    path.chmod(0o640)
+    store = plastic_plugin.NoteStore(path)
+    # 孤立代理字符编码不了：旧写法先清空文件再编码，写完是个空文件
+    with pytest.raises(UnicodeEncodeError):
+        store.write("半个表情 \ud83d")
+    assert store.read() == "记住小猫的名字\n"
+
+    store.write("新内容\n")
+    assert store.read() == "新内容\n"
+    assert path.stat().st_mode & 0o777 == 0o640
+    print("ok: failed write keeps the note")
+
+
+def test_undecodable_note_is_read_and_kept() -> None:
+    """不是有效 UTF-8 的文件照样读得出，原样另存一份且只报一次。"""
+    raw = "记住小猫的名字\n".encode("utf-8") + "尾".encode("utf-8")[:2]
+    path = _note_file(raw)
+    store = plastic_plugin.NoteStore(path)
+    with _captured_log() as lines:
+        assert store.read() == "记住小猫的名字\n\ufffd"
+        assert store.read() == "记住小猫的名字\n\ufffd"
+    assert path.read_bytes() == raw, "读取不得改动原文件"
+    kept = list(path.parent.glob("note.md.broken-*"))
+    assert [item.read_bytes() for item in kept] == [raw]
+    assert len(lines) == 1 and kept[0].name in lines[0]
+
+    store.write(store.read() + "新的一条\n")
+    assert store.read() == "记住小猫的名字\n\ufffd新的一条\n"
+    assert kept[0].read_bytes() == raw
+    print("ok: undecodable note is read and kept")
+
+
 def main() -> None:
     test_plugin_importable()
+    test_failed_write_keeps_note()
+    test_undecodable_note_is_read_and_kept()
     test_instruction_write_feedback()
     test_resolve_llm_route_prefers_task_names()
     test_resolve_llm_route_uses_model_name_when_not_a_task()
