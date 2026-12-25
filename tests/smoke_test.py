@@ -253,7 +253,7 @@ def test_automatic_max_tokens_has_a_ceiling() -> None:
 
 
 def test_compact_retries_stay_under_the_ceiling() -> None:
-    """重试时的翻倍也是自动的，同样不越过上限；用户填得更高时不越过用户的数。"""
+    """重试时的翻倍不越过上限，用户填得更高时不越过用户的数；到顶后不再用同一个数重试。"""
     import asyncio
 
     def asked(configured: int) -> list[object]:
@@ -265,8 +265,8 @@ def test_compact_retries_stay_under_the_ceiling() -> None:
         return [request["max_tokens"] for request in requests]
 
     assert asked(0) == [8000, 16000, 32000, 32768]
-    assert asked(30000) == [30000, 32768, 32768, 32768]
-    assert asked(50000) == [50000] * 4
+    assert asked(30000) == [30000, 32768]
+    assert asked(50000) == [50000]
     print("ok: compact retries stay under the ceiling")
 
 

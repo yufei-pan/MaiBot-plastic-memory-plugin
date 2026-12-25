@@ -1904,8 +1904,9 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             if not _should_retry_compact_output(result, content, size_limit):
                 break
 
-            previous_max = current_max
-            current_max = min(current_max * 2, ceiling)
+            next_max = min(current_max * 2, ceiling)
+            if next_max <= current_max:
+                break  # 已经到顶，原样再发一遍同样的请求没有意义
             self.ctx.logger.info(
                 "演化指令压缩输出可能因长度触顶被截断"
                 "（finish_reason=%s, 返回 %d 字符, 阈值 %d 字符, max_tokens=%d），"
@@ -1913,11 +1914,12 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 result.get("finish_reason") or "未提供/启发式",
                 len(content),
                 int(size_limit * COMPACT_LENGTH_RETRY_RATIO),
-                previous_max,
                 current_max,
+                next_max,
                 call_index + 1,
                 MAX_COMPACT_LENGTH_RETRIES,
             )
+            current_max = next_max
 
         if collected:
             best_result, best_content = max(collected, key=lambda item: len(item[1]))
