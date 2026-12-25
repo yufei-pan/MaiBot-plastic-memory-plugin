@@ -30,10 +30,10 @@ config_version = "1.6.0"
 # compact_model = "replyer"
 # 执行压缩时的采样温度。
 # compact_temperature = 0.3
-# 压缩 LLM 调用的最大 token 数；0 表示自动按 size_limit 的八倍计算
-# （为推理模型的 reasoning token 预留空间）。若该值小于 size_limit 会在日志中告警。
-# 若返回演化指令少于 size_limit 的 80%，视为可能被截断，会临时将 max_tokens 翻倍并重试（最多 3 次）；
-# 多次调用后会选用最长的那次响应。
+# 压缩 LLM 调用的最大 token 数；0 表示自动按 size_limit 的八倍计算，最多 32768
+# （为推理模型的 reasoning token 预留空间）。若小于 size_limit 会在日志中告警。
+# 若返回演化指令少于 size_limit 的 80%，视为可能被截断，会临时将 max_tokens 翻倍（同样最多到 32768）并重试（最多 3 次）；
+# 多次调用后会选用最长的那次响应；连 size_limit 的 10% 都不到时不算压缩结果，演化指令保持原样。
 # compact_max_tokens = 0
 # append_instruction / rewrite_instruction 写入前是否经 LLM 整理 planner 原始工具参数（默认开启；v0.3.0 起，若需原样落盘请设为 false）。
 # llm_rewrite_writes = true
@@ -41,7 +41,7 @@ config_version = "1.6.0"
 # rewrite_model = "replyer"
 # 写入整理时的采样温度。
 # rewrite_temperature = 0.3
-# 写入整理 LLM 调用的最大 token 数；0 表示自动按对应 size_limit 的八倍计算
+# 写入整理 LLM 调用的最大 token 数；0 表示自动按对应 size_limit 的八倍计算，最多 32768
 # （与 compact_max_tokens 相同，为 reasoning token 预留空间）。
 # rewrite_max_tokens = 0
 # 写入整理 LLM 返回空内容时的最大重试次数；仍失败则回退为原始参数合并结果。

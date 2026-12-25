@@ -242,11 +242,32 @@ def test_legacy_compact_model_follows_replyer() -> None:
     print("ok: legacy compact_model planner follows replyer")
 
 
-def test_resolve_rewrite_max_tokens_uses_size_limit_multiplier() -> None:
-    assert plastic_plugin._resolve_rewrite_max_tokens(0, 8192) == 8192 * 8
-    assert plastic_plugin._resolve_rewrite_max_tokens(0, 4096) == 4096 * 8
-    assert plastic_plugin._resolve_rewrite_max_tokens(12000, 8192) == 12000
-    print("ok: rewrite max_tokens follows size_limit multiplier")
+def test_automatic_max_tokens_has_a_ceiling() -> None:
+    """自动值是 size_limit 的八倍，最多 32768；用户自己填的数原样使用。"""
+    assert plastic_plugin._resolve_max_tokens(0, 2048) == 2048 * 8
+    assert plastic_plugin._resolve_max_tokens(0, 4096) == 32768
+    assert plastic_plugin._resolve_max_tokens(0, 8192) == 32768
+    assert plastic_plugin._resolve_max_tokens(12000, 8192) == 12000
+    assert plastic_plugin._resolve_max_tokens(65536, 8192) == 65536
+    print("ok: automatic max_tokens has a ceiling")
+
+
+def test_compact_retries_stay_under_the_ceiling() -> None:
+    """重试时的翻倍也是自动的，同样不越过上限；用户填得更高时不越过用户的数。"""
+    import asyncio
+
+    def asked(configured: int) -> list[object]:
+        # 每次都只返回上限的一半：像是被截断，于是一路重试到底
+        p, requests = _plugin_with_llm("记" * 2000, ["短" * 500])
+        p._size_limit = 1000
+        p._compact_max_tokens = configured
+        asyncio.run(p.compact_instructions())
+        return [request["max_tokens"] for request in requests]
+
+    assert asked(0) == [8000, 16000, 32000, 32768]
+    assert asked(30000) == [30000, 32768, 32768, 32768]
+    assert asked(50000) == [50000] * 4
+    print("ok: compact retries stay under the ceiling")
 
 
 def test_build_rewrite_payload_excludes_host_context() -> None:
@@ -795,7 +816,8 @@ def main() -> None:
     test_llm_generate_listing_failure_keeps_task_name()
     test_resolve_effective_defaults()
     test_legacy_compact_model_follows_replyer()
-    test_resolve_rewrite_max_tokens_uses_size_limit_multiplier()
+    test_automatic_max_tokens_has_a_ceiling()
+    test_compact_retries_stay_under_the_ceiling()
     test_build_rewrite_payload_excludes_host_context()
     test_empty_content_with_host_context_skips_llm()
     test_prepare_instruction_write_schedules_async_notice()

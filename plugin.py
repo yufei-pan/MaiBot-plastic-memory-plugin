@@ -134,6 +134,10 @@ DEFAULT_REWRITE_LLM_TIMEOUT_MS = DEFAULT_LLM_RPC_TIMEOUT_MS
 # compact_max_tokens = 0 时，自动 max_tokens = size_limit * 此倍数（推理模型会消耗大量 reasoning token）。
 AUTO_COMPACT_MAX_TOKENS_MULTIPLIER = 8
 
+# 自动得出的 max_tokens（含重试时的翻倍）最多到这里。实测 32768 对推理模型的几乎所有任务都够用；
+# 再大，不少服务商会直接拒绝整个请求，压缩与整理就次次失败，演化指令只增不减。用户自己填的数不受限。
+AUTO_MAX_TOKENS_CEILING = 32768
+
 # 单次压缩 LLM 调用链：首次请求 + 最多 MAX_COMPACT_LENGTH_RETRIES 次翻倍重试 = 最多 4 次调用。
 MAX_COMPACT_LENGTH_RETRIES = 3
 
@@ -438,25 +442,15 @@ def _apply_append_to_note(
     return new_content, None, inserted_after_anchor
 
 
-def _resolve_compact_max_tokens(configured: int, size_limit: int) -> int:
-    """解析压缩调用的 max_tokens。
+def _resolve_max_tokens(configured: int, size_limit: int) -> int:
+    """解析压缩与写入整理调用的 max_tokens。
 
-    configured 为 0 时自动取 ``size_limit * AUTO_COMPACT_MAX_TOKENS_MULTIPLIER``。
+    configured 为 0 时自动取 ``size_limit * AUTO_COMPACT_MAX_TOKENS_MULTIPLIER``（为 reasoning token
+    与接近 size_limit 的正文输出预留空间），不超过 ``AUTO_MAX_TOKENS_CEILING``。
     """
     if configured > 0:
         return configured
-    return size_limit * AUTO_COMPACT_MAX_TOKENS_MULTIPLIER
-
-
-def _resolve_rewrite_max_tokens(configured: int, size_limit: int) -> int:
-    """解析写入整理 LLM 调用的 max_tokens。
-
-    configured 为 0 时自动取 ``size_limit * AUTO_COMPACT_MAX_TOKENS_MULTIPLIER``（与压缩相同，
-    为 reasoning token 与接近 size_limit 的正文输出预留空间）。
-    """
-    if configured > 0:
-        return configured
-    return size_limit * AUTO_COMPACT_MAX_TOKENS_MULTIPLIER
+    return min(size_limit * AUTO_COMPACT_MAX_TOKENS_MULTIPLIER, AUTO_MAX_TOKENS_CEILING)
 
 
 def _should_retry_compact_output(
@@ -645,7 +639,7 @@ class MemorySectionConfig(PluginConfigBase):
         default=None,
         json_schema_extra={"placeholder": str(DEFAULT_COMPACT_MAX_TOKENS)},
         description=(
-            "压缩 LLM 调用的最大 token 数；0 表示自动按 size_limit 的八倍计算"
+            "压缩 LLM 调用的最大 token 数；0 表示自动按 size_limit 的八倍计算，最多 32768"
             "（为推理模型的 reasoning token 预留空间）。"
             "若小于 size_limit 会在日志中告警。"
         ),
@@ -719,7 +713,7 @@ class MemorySectionConfig(PluginConfigBase):
         default=None,
         json_schema_extra={"placeholder": str(DEFAULT_REWRITE_MAX_TOKENS)},
         description=(
-            "写入整理 LLM 调用的最大 token 数；0 表示自动按对应 size_limit 的八倍计算"
+            "写入整理 LLM 调用的最大 token 数；0 表示自动按对应 size_limit 的八倍计算，最多 32768"
             "（与 compact_max_tokens 相同，为 reasoning token 预留空间）。"
         ),
     )
@@ -1507,7 +1501,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         nickname = await self.ctx.config.get("bot.nickname", "麦麦") or "麦麦"
         personality = await self.ctx.config.get("personality.personality", "") or ""
         reply_style = await self.ctx.config.get("personality.reply_style", "") or ""
-        max_tokens = _resolve_rewrite_max_tokens(self._rewrite_max_tokens, size_limit)
+        max_tokens = _resolve_max_tokens(self._rewrite_max_tokens, size_limit)
         rewrite_timeout_ms = max(self._hook_timeout_ms, self._llm_rpc_timeout_ms)
         prompt = _render(
             self._rewrite_prompt_template,
@@ -1888,6 +1882,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
     async def _generate_compact_llm(self, prompt: str, max_tokens: int, size_limit: int) -> dict[str, Any]:
         """调用 LLM 执行压缩；必要时翻倍 max_tokens 重试，并在多次结果中取最长演化指令。"""
         current_max = max_tokens
+        ceiling = max(max_tokens, AUTO_MAX_TOKENS_CEILING)
         collected: list[tuple[dict[str, Any], str]] = []
         result: dict[str, Any] = {"success": False, "response": ""}
         compact_timeout_ms = max(self._hook_timeout_ms, self._llm_rpc_timeout_ms)
@@ -1912,11 +1907,11 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 break
 
             previous_max = current_max
-            current_max *= 2
+            current_max = min(current_max * 2, ceiling)
             self.ctx.logger.info(
                 "演化指令压缩输出可能因长度触顶被截断"
                 "（finish_reason=%s, 返回 %d 字符, 阈值 %d 字符, max_tokens=%d），"
-                "临时将 max_tokens 提升至 %d 并重试（第 %d/%d 次）",
+                "以 max_tokens=%d 重试（第 %d/%d 次）",
                 result.get("finish_reason") or "未提供/启发式",
                 len(content),
                 int(size_limit * COMPACT_LENGTH_RETRY_RATIO),
@@ -1946,8 +1941,8 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         personality = await self.ctx.config.get("personality.personality", "") or ""
         reply_style = await self.ctx.config.get("personality.reply_style", "") or ""
 
-        max_tokens = _resolve_compact_max_tokens(self._compact_max_tokens, size_limit)
-        if self._compact_max_tokens > 0 and max_tokens < size_limit:
+        max_tokens = _resolve_max_tokens(self._compact_max_tokens, size_limit)
+        if max_tokens < size_limit:
             self.ctx.logger.warning(
                 "%s演化指令压缩 max_tokens(%d) 小于 size_limit(%d)，可能无法压缩到目标长度",
                 scope_label,
