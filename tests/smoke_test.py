@@ -799,8 +799,41 @@ def test_configured_chat_folder_counts_from_the_start() -> None:
     print("ok: configured chat folder counts from the start")
 
 
+def test_tool_texts_promise_only_declared_parameters() -> None:
+    """宿主会去掉没声明的参数：工具说明与报错里不能让模型改用它们传正文。"""
+    import re
+
+    p = plastic_plugin.PlasticMemoryPlugin()
+    tools = [item for item in p.get_components() if item["name"].endswith("_instruction")]
+    assert len(tools) == 2
+    for tool in tools:
+        texts = f"{tool} {p._empty_write_error(tool['name'], rewrite=tool['name'].startswith('rewrite'))}"
+        assert "content" in texts
+        assert not re.search(r"\b(instruction|note|text)\b", texts), texts
+    print("ok: tool texts promise only declared parameters")
+
+
+def test_polish_replaces_the_appended_piece() -> None:
+    """整理换掉的是刚写入的那一段，不是前面碰巧相同的文字。"""
+    import asyncio
+
+    async def append(note: str, **arguments: str) -> str:
+        p, _ = _plugin_with_llm(note, ["整理后"])
+        await _call_and_wait(p, p.append_instruction(**arguments))
+        return p._global_store.read()
+
+    assert asyncio.run(append("喜欢猫\n别的\n", content="喜欢猫")) == "喜欢猫\n别的\n整理后\n\n"
+    assert (
+        asyncio.run(append("喜欢猫\n甲\n乙\n", content="喜欢猫", insert_after_string="甲\n"))
+        == "喜欢猫\n甲\n整理后\n乙\n"
+    )
+    print("ok: polish replaces the appended piece")
+
+
 def main() -> None:
     test_plugin_importable()
+    test_tool_texts_promise_only_declared_parameters()
+    test_polish_replaces_the_appended_piece()
     test_configured_chat_folder_counts_from_the_start()
     test_compact_keeps_the_note_before_it()
     test_absurdly_short_compact_answer_does_not_count()

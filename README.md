@@ -22,7 +22,7 @@ MaiBot 的记忆系统没法让麦麦在运行时反向改写自身——写一�
 - `stream` → 仅当前聊天流的自我演化接口（stream id 由插件从上下文解析，**不能**指定其他聊天流）
 
 **LLM 写入整理（默认开启，后台异步）**  
-`append_instruction` / `rewrite_instruction` 默认会先将 planner 传入的实质正文（`content` / `instruction` / `note` / `text` 等）**原样落盘**，再在后台交给 **replyer** 模型整理并替换为演化指令正文——与超限 **compact** 相同，**不会阻塞工具返回**，因此不会触发 Host 60s 的 `plugin.invoke_tool` 超时。Host 注入的 `stream_id` 等会话上下文字段**不会**进入整理 prompt。若无实质正文则拒绝写入。后台整理失败时保留已落盘的原始正文。可通过 `llm_rewrite_writes = false` 关闭整理，仅直写落盘。
+`append_instruction` / `rewrite_instruction` 默认会先将 planner 传入的正文（`content`）**原样落盘**，再在后台交给 **replyer** 模型整理并替换为演化指令正文——与超限 **compact** 相同，**不会阻塞工具返回**，因此不会触发 Host 60s 的 `plugin.invoke_tool` 超时。Host 注入的 `stream_id` 等会话上下文字段**不会**进入整理 prompt。若无实质正文则拒绝写入。后台整理失败时保留已落盘的原始正文。可通过 `llm_rewrite_writes = false` 关闭整理，仅直写落盘。
 
 > [!NOTE]
 > 从 v0.3.0 起 `llm_rewrite_writes` 默认 `true`。若你希望 planner 写入内容原样落盘（不经 LLM 整理），请在 `config.toml` 中显式设置 `llm_rewrite_writes = false`。
@@ -58,16 +58,16 @@ MaiBot 的记忆系统没法让麦麦在运行时反向改写自身——写一�
 > [!NOTE]
 > 实现层还静默接受 `scope="chat"` 作为 `stream` 的别名，但 LLM 工具描述与注入提示里不会提到这一点。
 
-### `append_instruction(content="", scope="global", insert_after_string="")`
+### `append_instruction(content, scope="global", insert_after_string="")`
 
-向自我演化接口写入演化指令。`content` 可省略；默认经 LLM 整理其余工具参数（见上文）。若结尾没有换行会自动补上。超过上限时后台异步压缩，工具立即返回。
+向自我演化接口写入演化指令，默认随后经 LLM 整理（见上文）。若结尾没有换行会自动补上。超过上限时后台异步压缩，工具立即返回。
 
 - 省略 **`insert_after_string`** — 追加到演化指令**末尾**（与原先行为相同）
 - 指定 **`insert_after_string`** — 插入到该字符串**第一次出现**的位置之后；找不到则不写入
 
-### `rewrite_instruction(content="", scope="global")`
+### `rewrite_instruction(content, scope="global")`
 
-用整理后的内容 **完全覆盖**演化指令。`content` 可省略。超过上限时同样在后台异步压缩。
+用 `content` **完全覆盖**演化指令，默认随后经 LLM 整理。超过上限时同样在后台异步压缩。
 
 ### `compact_instructions(scope="global")`
 

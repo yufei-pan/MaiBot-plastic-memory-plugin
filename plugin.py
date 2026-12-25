@@ -370,7 +370,8 @@ def _coalesce_text(primary: str, kwargs: dict[str, Any], *aliases: str) -> str:
     """取正文：优先用显式参数；为空时回退到 kwargs 里常见的同义键。
 
     麦麦常凭工具名臆测参数名（如对演化指令工具传 instruction/note/text 而非 content），
-    这里做输入归一化，让这类调用也能正确写入。注意：这不是兜底——若各处都为空，
+    这里做输入归一化，让这类调用也能正确写入。宿主（1.4.11、1.5.0）会先去掉没声明的参数，到不了这里，
+    所以工具说明里只提 content。注意：这不是兜底——若各处都为空，
     返回空串交由调用方显式报错，绝不静默写空 / 清空演化指令。
     """
     if str(primary or "").strip():
@@ -418,28 +419,26 @@ def _apply_append_to_note(
     current: str,
     content: str,
     insert_after_string: str = "",
-) -> tuple[str, Optional[str], bool]:
+) -> tuple[str, Optional[str], int]:
     """将 content 写入演化指令存储。
 
     Returns:
-        (new_content, error_message, inserted_after_anchor)
-        ``inserted_after_anchor`` 为 True 表示按锚点插入，False 表示追加到末尾。
+        (new_content, error_message, insert_at)
+        ``insert_at`` 是 content 在 new_content 里的起始位置。
     """
     anchor = insert_after_string
     if anchor:
         index = current.find(anchor)
         if index == -1:
-            return current, "未在演化指令中找到指定的 insert_after_string，未写入。", False
+            return current, "未在演化指令中找到指定的 insert_after_string，未写入。", 0
         insert_at = index + len(anchor)
-        new_content = current[:insert_at] + content + current[insert_at:]
-        inserted_after_anchor = True
     else:
-        new_content = current + content
-        inserted_after_anchor = False
+        insert_at = len(current)
+    new_content = current[:insert_at] + content + current[insert_at:]
 
     if new_content and not new_content.endswith("\n"):
         new_content += "\n"
-    return new_content, None, inserted_after_anchor
+    return new_content, None, insert_at
 
 
 def _resolve_max_tokens(configured: int, size_limit: int) -> int:
@@ -1559,9 +1558,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         tool_name: str,
         raw_payload: str,
         written_snapshot: str,
-        raw_written: str,
-        *,
-        rewrite_mode: bool,
+        written_range: tuple[int, int],
     ) -> None:
         """调度后台 LLM 整理任务（非阻塞）。"""
         task = asyncio.create_task(
@@ -1572,8 +1569,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 tool_name,
                 raw_payload,
                 written_snapshot,
-                raw_written,
-                rewrite_mode=rewrite_mode,
+                written_range,
             )
         )
         self._pending.add(task)
@@ -1587,9 +1583,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         tool_name: str,
         raw_payload: str,
         written_snapshot: str,
-        raw_written: str,
-        *,
-        rewrite_mode: bool,
+        written_range: tuple[int, int],
     ) -> None:
         """后台 LLM 整理包装：吞掉异常仅记录日志。"""
         try:
@@ -1600,8 +1594,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 tool_name,
                 raw_payload,
                 written_snapshot,
-                raw_written,
-                rewrite_mode=rewrite_mode,
+                written_range,
             )
         except asyncio.CancelledError:
             raise
@@ -1618,11 +1611,12 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         tool_name: str,
         raw_payload: str,
         written_snapshot: str,
-        raw_written: str,
-        *,
-        rewrite_mode: bool,
+        written_range: tuple[int, int],
     ) -> None:
-        """在锁外调用 LLM 整理，写回前校验快照未被并发修改。"""
+        """在锁外调用 LLM 整理，写回前校验快照未被并发修改。
+
+        ``written_range`` 是刚写入的正文在快照里的起止位置，整理结果只换掉这一段；覆盖时是整份。
+        """
         polished = await self._rewrite_write_payload(tool_name, scope_label, size_limit, raw_payload)
         if not polished.strip():
             self.ctx.logger.warning("%s演化指令后台 LLM 整理未产出内容，保留原始写入", scope_label)
@@ -1638,18 +1632,9 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                     scope_label,
                 )
                 return
-            if rewrite_mode:
-                # 覆盖与它的整理是同一次替换：.bak 已在覆盖时留好，这里再留就把它顶掉了
-                final = polished
-            else:
-                segment_index = current.find(raw_written)
-                if segment_index < 0:
-                    self.ctx.logger.warning(
-                        "%s演化指令后台整理找不到原始片段，跳过整理写入",
-                        scope_label,
-                    )
-                    return
-                final = current[:segment_index] + polished + current[segment_index + len(raw_written) :]
+            start, end = written_range
+            final = current[:start] + polished + current[end:]
+            # 覆盖与它的整理是同一次替换：.bak 已在覆盖时留好，这里再留就把它顶掉了
             store.write(final)
 
         self.ctx.logger.info(
@@ -1665,11 +1650,11 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         if rewrite:
             return (
                 f"{tool_name} 未收到可写入的演化指令内容，已拒绝以防误清空（原内容已保留）。"
-                "请通过 content、instruction、note、text 等参数提供正文后重试。"
+                "请通过 content 参数提供正文后重试。"
             )
         return (
             f"{tool_name} 未收到可写入的演化指令内容，未写入（原内容保持不变）。"
-            "请通过 content、instruction、note、text 等参数提供正文后重试。"
+            "请通过 content 参数提供正文后重试。"
         )
 
     # ------------------------------------------------------------------ #
@@ -1684,7 +1669,6 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             "未指定 insert_after_string 时追加到演化指令末尾；"
             "指定时插入到该字符串【第一次出现】的位置之后（找不到则不写入）。"
             "默认会将工具参数先原样落盘，再在后台经 LLM 整理为演化指令正文（可关 llm_rewrite_writes）。"
-            "content 可省略，也可通过 instruction、note、text 等参数传正文。"
             "建议使用 Markdown 书写（如标题、列表），但不强制。"
             "LLM 整理与超限压缩均在后台异步进行，本工具会立即返回。"
         ),
@@ -1692,8 +1676,8 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             ToolParameterInfo(
                 name="content",
                 param_type=ToolParamType.STRING,
-                description="要写入的演化指令正文；可省略，改用 instruction、note、text 等参数。",
-                required=False,
+                description="要写入的演化指令正文。",
+                required=True,
             ),
             SCOPE_TOOL_PARAM,
             ToolParameterInfo(
@@ -1727,7 +1711,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 current = store.read()
             except NoteStoreReadError as exc:
                 return {"content": str(exc)}
-            new_content, append_error, inserted_after_anchor = _apply_append_to_note(
+            new_content, append_error, insert_at = _apply_append_to_note(
                 current,
                 resolved,
                 insert_after_string,
@@ -1747,15 +1731,14 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 "append_instruction",
                 polish_payload,
                 written_snapshot,
-                resolved,
-                rewrite_mode=False,
+                (insert_at, insert_at + len(resolved)),
             )
 
         over = used > size_limit
         if over:
             self._schedule_compact(store, size_limit, scope_label)
         free = max(0, size_limit - used)
-        if inserted_after_anchor:
+        if insert_after_string:
             action = f"已在{scope_label}演化指令中指定字符串之后插入内容"
         else:
             action = f"已追加到{scope_label}演化指令末尾"
@@ -1773,7 +1756,6 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             "这是你唯一能反向改写自身的接口——写入即自我演化，请慎重。"
             "默认 scope=\"global\" 覆盖全局自我演化接口中的指令；scope=\"stream\" 仅覆盖当前聊天流的自我演化接口中的指令。"
             "默认会将工具参数先原样落盘，再在后台经 LLM 整理为演化指令正文（可关 llm_rewrite_writes）。"
-            "content 可省略，也可通过 instruction、note、text 等参数传正文。"
             "建议使用 Markdown 书写，但不强制。"
             "LLM 整理与超限压缩均在后台异步进行，本工具会立即返回。"
         ),
@@ -1781,8 +1763,8 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             ToolParameterInfo(
                 name="content",
                 param_type=ToolParamType.STRING,
-                description="用于完全覆盖演化指令的全部新内容；可省略，改用 instruction、note、text 等参数。",
-                required=False,
+                description="用于完全覆盖演化指令的全部新内容。",
+                required=True,
             ),
             SCOPE_TOOL_PARAM,
         ],
@@ -1815,8 +1797,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 "rewrite_instruction",
                 polish_payload,
                 written_snapshot,
-                resolved if resolved.endswith("\n") else resolved + "\n",
-                rewrite_mode=True,
+                (0, len(written_snapshot)),
             )
 
         over = used > size_limit
