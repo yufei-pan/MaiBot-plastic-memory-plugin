@@ -1159,13 +1159,9 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             if restored is not None:
                 self.set_plugin_config(restored)
         self._refresh_config()
-        note_path = self._resolve_note_path()
-        self._global_store = NoteStore(note_path)
-        note_path.parent.mkdir(parents=True, exist_ok=True)
-        self._per_chat_note_folder.mkdir(parents=True, exist_ok=True)
         self.ctx.logger.info(
             "演化指令插件已加载：全局演化指令=%s（上限 %d 字符），聊天流目录=%s（上限 %d 字符）",
-            note_path,
+            self._resolve_note_path(),
             self._size_limit,
             self._per_chat_note_folder,
             self._per_chat_size_limit,
@@ -1184,15 +1180,6 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         del config_data
         if scope == "self":
             self._refresh_config()
-            note_path = self._resolve_note_path()
-            chat_folder = self._resolve_chat_note_folder()
-            if self._global_store is None or self._global_store.path != note_path:
-                self._global_store = NoteStore(note_path)
-                note_path.parent.mkdir(parents=True, exist_ok=True)
-            if chat_folder != self._per_chat_note_folder:
-                self._chat_stores.clear()
-            self._per_chat_note_folder = chat_folder
-            chat_folder.mkdir(parents=True, exist_ok=True)
             self.ctx.logger.info("演化指令插件配置已更新: version=%s", version)
 
     def normalize_plugin_config(
@@ -1232,11 +1219,10 @@ class PlasticMemoryPlugin(MaiBotPlugin):
     # 配置辅助
     # ------------------------------------------------------------------ #
     def _refresh_config(self) -> None:
-        """从强类型配置刷新派生缓存。"""
+        """从强类型配置刷新派生缓存与存储路径。"""
         effective = resolve_effective_memory_config(self.config.memory)
         self._size_limit = effective.size_limit
         self._per_chat_size_limit = effective.per_chat_size_limit
-        self._per_chat_note_folder = self._resolve_chat_note_folder()
         self._inject_when_empty = effective.inject_when_empty
         self._inject_to_planner = effective.inject_to_planner
         self._inject_to_replyer = effective.inject_to_replyer
@@ -1258,6 +1244,19 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         self._rewrite_prompt_template = effective.rewrite_prompt_template
         self._note_file = effective.note_file
         self._chat_note_folder_name = effective.per_chat_note_folder
+        self._refresh_paths()
+
+    def _refresh_paths(self) -> None:
+        """按配置打开存储；路径没变的沿用原来的，正在进行的写入还握着它们的锁。"""
+        note_path = self._resolve_note_path()
+        if self._global_store is None or self._global_store.path != note_path:
+            self._global_store = NoteStore(note_path)
+        chat_folder = self._resolve_chat_note_folder()
+        if chat_folder != self._per_chat_note_folder:
+            self._chat_stores.clear()
+            self._per_chat_note_folder = chat_folder
+        note_path.parent.mkdir(parents=True, exist_ok=True)
+        chat_folder.mkdir(parents=True, exist_ok=True)
 
     def _resolve_path_under_plugin(self, raw: str, default: str) -> Path:
         """解析相对/绝对路径，相对路径基于插件目录。"""
@@ -1286,10 +1285,25 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         if store is not None:
             return store
         path = self._resolve_chat_note_path(stream_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._adopt_default_chat_note(path)
         store = NoteStore(path)
         self._chat_stores[safe_name] = store
-        path.parent.mkdir(parents=True, exist_ok=True)
         return store
+
+    def _adopt_default_chat_note(self, path: Path) -> None:
+        """0.4.8 及更早每次启动都忽略自定义目录，写进了默认目录：第一次用到时搬过来。"""
+        default_folder = self._resolve_path_under_plugin("", DEFAULT_PER_CHAT_NOTE_FOLDER)
+        old = default_folder / path.name
+        if old == path or not old.exists():
+            return
+        if path.exists():
+            _logger.warning("%s 与 %s 都有演化指令，使用前者；后者原样留着，需要的内容请手动合并", path, old)
+            return
+        # 自定义目录可能在另一个挂载上，不能直接改名
+        _copy_into_place(old, path)
+        old.unlink()
+        _logger.info("已把演化指令 %s 搬到 %s", old, path)
 
     def _resolve_target(
         self,

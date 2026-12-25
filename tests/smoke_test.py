@@ -62,10 +62,12 @@ def _captured_log() -> Iterator[list[str]]:
     handler.emit = lambda record: lines.append(record.getMessage())
     logger = logging.getLogger("plugin.com.0-hz.plastic-memory")
     logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
     try:
         yield lines
     finally:
         logger.removeHandler(handler)
+        logger.setLevel(logging.NOTSET)
 
 
 def test_legacy_runtime_default_follows_code_not_file() -> None:
@@ -723,8 +725,62 @@ def test_rewrite_keeps_the_note_before_it() -> None:
     print("ok: rewrite keeps the note before it")
 
 
+def _set_chat_folder(plugin: plastic_plugin.PlasticMemoryPlugin, folder: str) -> None:
+    plugin.set_plugin_config(
+        {
+            "plugin": {"config_version": plastic_plugin.CURRENT_CONFIG_VERSION},
+            "memory": {"per_chat_note_folder": folder},
+        }
+    )
+
+
+def _loaded_plugin(plugin_dir: Path, chat_folder: str) -> plastic_plugin.PlasticMemoryPlugin:
+    """插件目录换成临时目录，并按 ``per_chat_note_folder = chat_folder`` 走一遍真正的加载。"""
+    import asyncio
+
+    p, _ = _plugin_with_llm("", ["整理后"])
+    p._plugin_dir = plugin_dir
+    p._global_store = None
+    _set_chat_folder(p, chat_folder)
+    asyncio.run(p.on_load())
+    return p
+
+
+def test_configured_chat_folder_counts_from_the_start() -> None:
+    """自定义目录从加载起就生效；以前写进默认目录的搬过去，两边都有时都不动并记日志。"""
+    import asyncio
+    import tempfile
+
+    plugin_dir = Path(tempfile.mkdtemp(prefix="pm-folder-"))
+    default = plugin_dir / "chat_notes"
+    default.mkdir()
+    (default / "chat-1.md").write_text("默认目录里的记忆\n", encoding="utf-8")
+    (default / "chat-2.md").write_text("旧的一份\n", encoding="utf-8")
+    custom = plugin_dir / "elsewhere" / "notes"
+    custom.mkdir(parents=True)
+    (custom / "chat-2.md").write_text("新的一份\n", encoding="utf-8")
+
+    with _captured_log() as lines:
+        p = _loaded_plugin(plugin_dir, "elsewhere/notes")
+        assert p._get_chat_store("chat-1").path == custom / "chat-1.md"
+        assert p._get_chat_store("chat-1").read() == "默认目录里的记忆\n"
+        assert not (default / "chat-1.md").exists()
+        assert p._get_chat_store("chat-2").read() == "新的一份\n"
+        assert (default / "chat-2.md").read_text(encoding="utf-8") == "旧的一份\n"
+        assert p._get_chat_store("chat-3").read() == ""
+    assert sum("chat-1.md" in line for line in lines) == 1
+    assert sum("chat-2.md" in line for line in lines) == 1
+
+    # 热更新换目录：已打开的聊天流也跟着换
+    _set_chat_folder(p, "third")
+    asyncio.run(p.on_config_update("self", {}, "1"))
+    assert p._get_chat_store("chat-3").path == plugin_dir / "third" / "chat-3.md"
+    print("ok: configured chat folder counts from the start")
+
+
 def main() -> None:
     test_plugin_importable()
+    test_configured_chat_folder_counts_from_the_start()
     test_compact_keeps_the_note_before_it()
     test_absurdly_short_compact_answer_does_not_count()
     test_rewrite_keeps_the_note_before_it()
