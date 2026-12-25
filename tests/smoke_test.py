@@ -862,6 +862,45 @@ def test_configured_chat_folder_counts_from_the_start() -> None:
     print("ok: configured chat folder counts from the start")
 
 
+def test_unusable_chat_folder_keeps_the_memory() -> None:
+    """自定义目录用不了时照常加载、照常注入全局与本聊天流的演化指令，写入落在默认目录。"""
+    import asyncio
+    import tempfile
+
+    # "blocked" 是个文件，建不出目录；"/proc" 目录在，但搬不进文件
+    for folder in ("blocked", "blocked/notes", "/proc"):
+        plugin_dir = Path(tempfile.mkdtemp(prefix="pm-unusable-"))
+        (plugin_dir / "blocked").write_text("", encoding="utf-8")
+        old = plugin_dir / "chat_notes" / "chat-1.md"
+        old.parent.mkdir()
+        old.write_text("默认目录里的记忆\n", encoding="utf-8")
+
+        with _captured_log() as lines:
+            p = _loaded_plugin(plugin_dir, folder)
+            p._llm_rewrite_writes = False
+            p._global_store.write("全局的记忆\n")
+            result = asyncio.run(p._inject({"messages": [], "stream_id": "chat-1"}, p._injection_template))
+            asyncio.run(p.append_instruction(content="新的一条", scope="stream", stream_id="chat-1"))
+
+        injected = result["modified_kwargs"]["messages"][0]["content"]
+        assert "全局的记忆" in injected and "默认目录里的记忆" in injected
+        assert old.read_text(encoding="utf-8") == "默认目录里的记忆\n新的一条\n"
+        assert sum("per_chat_note_folder" in line for line in lines) == 1
+    print("ok: unusable chat folder keeps the memory")
+
+
+def test_unreachable_note_is_a_read_error() -> None:
+    """连文件在不在都查不了时（目录没有权限、名字过长）算读取失败，不拖累另一份演化指令。"""
+    import tempfile
+
+    import pytest
+
+    store = plastic_plugin.NoteStore(Path(tempfile.mkdtemp(prefix="pm-note-")) / ("长" * 200 + ".md"))
+    with pytest.raises(plastic_plugin.NoteStoreReadError):
+        store.read()
+    print("ok: unreachable note is a read error")
+
+
 def test_tool_texts_promise_only_declared_parameters() -> None:
     """宿主会去掉没声明的参数：工具说明与报错里不能让模型改用它们传正文。"""
     import re
@@ -898,6 +937,8 @@ def main() -> None:
     test_tool_texts_promise_only_declared_parameters()
     test_polish_replaces_the_appended_piece()
     test_configured_chat_folder_counts_from_the_start()
+    test_unusable_chat_folder_keeps_the_memory()
+    test_unreachable_note_is_a_read_error()
     test_compact_keeps_the_note_before_it()
     test_absurdly_short_compact_answer_does_not_count()
     test_rewrite_keeps_the_note_before_it()

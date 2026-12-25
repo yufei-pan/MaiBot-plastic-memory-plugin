@@ -532,9 +532,9 @@ class NoteStore:
         Raises:
             NoteStoreReadError: 文件存在但读取失败（权限、I/O 错误等）。
         """
-        if not self.path.exists():
-            return ""
         try:
+            if not self.path.exists():
+                return ""
             try:
                 return self.path.read_text(encoding="utf-8")
             except UnicodeDecodeError as exc:
@@ -1250,7 +1250,6 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             self._chat_stores.clear()
             self._per_chat_note_folder = chat_folder
         note_path.parent.mkdir(parents=True, exist_ok=True)
-        chat_folder.mkdir(parents=True, exist_ok=True)
 
     def _resolve_path_under_plugin(self, raw: str, default: str) -> Path:
         """解析相对/绝对路径，相对路径基于插件目录。"""
@@ -1273,14 +1272,22 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         return self._per_chat_note_folder / f"{safe_name}.md"
 
     def _get_chat_store(self, stream_id: str) -> NoteStore:
-        """获取（或懒创建）指定聊天流的演化指令存储。"""
+        """获取（或懒创建）指定聊天流的演化指令存储。
+
+        配置的目录用不了时仍用默认目录里的文件，记忆照读照写；目录修好、重启之后再搬过去。
+        """
         safe_name = _safe_stream_filename(stream_id)
         store = self._chat_stores.get(safe_name)
         if store is not None:
             return store
         path = self._resolve_chat_note_path(stream_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._adopt_default_chat_note(path)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._adopt_default_chat_note(path)
+        except OSError as exc:
+            fallback = self._resolve_path_under_plugin("", DEFAULT_PER_CHAT_NOTE_FOLDER) / path.name
+            _logger.warning("per_chat_note_folder %s 用不了（%s），本聊天流演化指令仍用 %s", path.parent, exc, fallback)
+            path = fallback
         store = NoteStore(path)
         self._chat_stores[safe_name] = store
         return store
