@@ -22,7 +22,7 @@ MaiBot 的记忆系统没法让麦麦在运行时反向改写自身——写一�
 - `stream` → 仅当前聊天流的自我演化接口（stream id 由插件从上下文解析，**不能**指定其他聊天流）
 
 **LLM 写入整理（默认开启，后台异步）**  
-`append_instruction` / `rewrite_instruction` 默认会先将 planner 传入的正文（`content`）**原样落盘**，再在后台交给 **replyer** 模型整理并替换为演化指令正文——与超限 **compact** 相同，**不会阻塞工具返回**，因此不会触发 Host 60s 的 `plugin.invoke_tool` 超时。Host 注入的 `stream_id` 等会话上下文字段**不会**进入整理 prompt。若无实质正文则拒绝写入。后台整理失败时保留已落盘的原始正文。可通过 `llm_rewrite_writes = false` 关闭整理，仅直写落盘。
+`append_instruction` / `rewrite_instruction` 默认会先将 planner 传入的正文（`content`）**原样落盘**，再在后台交给 **replyer** 模型整理并替换为演化指令正文——与超限 **compact** 相同，**不会阻塞工具返回**，因此不会触发 Host 60s 的 `plugin.invoke_tool` 超时。Host 注入的 `stream_id` 等会话上下文字段**不会**进入整理 prompt。若无实质正文则拒绝写入。后台整理失败时保留已落盘的原始正文；整理返回的内容不到被换掉那段的 10%（拒答、一句「已完成」）时也一样，日志里会有一行。可通过 `llm_rewrite_writes = false` 关闭整理，仅直写落盘。
 
 > [!NOTE]
 > 从 v0.3.0 起 `llm_rewrite_writes` 默认 `true`。若你希望 planner 写入内容原样落盘（不经 LLM 整理），请在 `config.toml` 中显式设置 `llm_rewrite_writes = false`。

@@ -795,6 +795,20 @@ def test_rewrite_over_the_limit_keeps_the_note_before_it() -> None:
     print("ok: rewrite over the limit keeps the note before it")
 
 
+def test_absurdly_short_polish_answer_does_not_count() -> None:
+    """整理返回不到被换掉那段的一成（拒答）时不算：原样写入的正文留着，日志里有一行。"""
+    import asyncio
+
+    raw = "记住小猫的名字。" * 40
+    for tool, kept in (("rewrite_instruction", raw + "\n"), ("append_instruction", "旧的记忆\n" + raw + "\n")):
+        p, _ = _plugin_with_llm("旧的记忆\n", ["抱歉，我无法处理这个请求。"])
+        with _captured_log() as lines:
+            asyncio.run(_call_and_wait(p, getattr(p, tool)(content=raw)))
+        assert p._global_store.read() == kept
+        assert any("不算整理结果" in line for line in lines)
+    print("ok: absurdly short polish answer does not count")
+
+
 def _set_chat_folder(plugin: plastic_plugin.PlasticMemoryPlugin, folder: str) -> None:
     plugin.set_plugin_config(
         {
@@ -888,6 +902,7 @@ def main() -> None:
     test_absurdly_short_compact_answer_does_not_count()
     test_rewrite_keeps_the_note_before_it()
     test_rewrite_over_the_limit_keeps_the_note_before_it()
+    test_absurdly_short_polish_answer_does_not_count()
     test_failed_write_keeps_note()
     test_undecodable_note_is_read_and_kept()
     test_instruction_write_feedback()
