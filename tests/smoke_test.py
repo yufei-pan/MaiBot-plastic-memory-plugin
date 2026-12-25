@@ -768,7 +768,7 @@ def test_rewrite_over_the_limit_keeps_the_note_before_it() -> None:
     import asyncio
 
     old = "积累了很久的记忆\n"
-    new = "新" * 300
+    new = "新" * 150
     compacted = "紧" * 60
 
     async def rewrite(polish: str | None, polish_last: bool) -> plastic_plugin.NoteStore:
@@ -808,16 +808,16 @@ def test_rewrite_over_the_limit_keeps_the_note_before_it() -> None:
 
 
 def test_absurdly_short_polish_answer_does_not_count() -> None:
-    """整理返回不到被换掉那段的一成（拒答）时不算：原样写入的正文留着，日志里有一行。"""
+    """整理返回不到被换掉那段的一半（拒答）时不算：原样写入的正文留着，日志里有一行。"""
     import asyncio
 
-    raw = "记住小猫的名字。" * 40
-    for tool, kept in (("rewrite_instruction", raw + "\n"), ("append_instruction", "旧的记忆\n" + raw + "\n")):
-        p, _ = _plugin_with_llm("旧的记忆\n", ["抱歉，我无法处理这个请求。"])
-        with _captured_log() as lines:
-            asyncio.run(_call_and_wait(p, getattr(p, tool)(content=raw)))
-        assert p._global_store.read() == kept
-        assert any("不算整理结果" in line for line in lines)
+    for raw in ("记住小猫的名字。" * 40, "记住小猫的名字。" * 4):
+        for tool, kept in (("rewrite_instruction", raw + "\n"), ("append_instruction", "旧的记忆\n" + raw + "\n")):
+            p, _ = _plugin_with_llm("旧的记忆\n", ["抱歉，我无法处理这个请求。"])
+            with _captured_log() as lines:
+                asyncio.run(_call_and_wait(p, getattr(p, tool)(content=raw)))
+            assert p._global_store.read() == kept
+            assert any("不算整理结果" in line for line in lines)
     print("ok: absurdly short polish answer does not count")
 
 

@@ -145,12 +145,15 @@ MAX_COMPACT_LENGTH_RETRIES = 3
 COMPACT_LENGTH_RETRY_RATIO = 0.8
 
 # 低于 size_limit 这一比例的返回不算压缩结果（拒答、一句「已完成」），演化指令保持原样。
-# 整理同理：返回不到被换掉那段的这一比例时不算整理结果，原样写入的正文留着。
-# （被换掉的那段只有百来字时，一成比一句拒答还短，这条拦不住。）
 # 提示词要的是「压到 size_limit 以内并尽量保留关键信息」，剩不到一成就是把九成以上丢了；
 # 拒答按几十到两百字估，默认两档上限的一成是 409 与 819 字符，拦得住。
 # 不取更高：误收有 .precompact 可以找回，误拒则会让演化指令一直压不下去。
 COMPACT_MIN_RATIO = 0.1
+
+# 写入整理返回不到被换掉那段的这一比例时不算整理结果（拒答、输出被截断），原样写入的正文留着。
+# 比压缩的高：提示词要的是「保留全部实质信息」，好的整理短不到一半；误拒只是少了润色，
+# 误收则把麦麦刚写下的话换没了，追加的那段没有备份。
+POLISH_MIN_RATIO = 0.5
 
 # Host 若将来暴露 finish_reason，这些值表示输出因长度/ token 上限被截断。
 _LENGTH_FINISH_REASONS = frozenset(
@@ -1631,7 +1634,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             self.ctx.logger.warning("%s演化指令后台 LLM 整理未产出内容，保留原始写入", scope_label)
             return
         start, end = written_range
-        min_chars = max(1, int((end - start) * COMPACT_MIN_RATIO))
+        min_chars = max(1, int((end - start) * POLISH_MIN_RATIO))
         if len(polished) < min_chars:
             self.ctx.logger.warning(
                 "%s演化指令后台 LLM 整理只返回 %d 字符（低于 %d），不算整理结果，保留原始写入",
