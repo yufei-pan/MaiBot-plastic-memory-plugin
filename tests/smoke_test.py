@@ -829,6 +829,8 @@ def test_polish_without_a_complete_pair_does_not_count() -> None:
         f"{start}\n\n{end}",
         f"{start}{end}",
         f"记住小猫的名字。\n{end}",
+        # 宿主留在回答里的思考打过草稿，正式回答是拒答
+        f"先打草稿：\n{start}\n草稿\n{end}\n</think>\n抱歉，我无法处理这个请求。",
     )
     for answer in answers:
         # 比拒答短的、差不多长的、长得多的
@@ -857,6 +859,12 @@ def test_polish_takes_only_what_stands_between_the_marks() -> None:
         f"好的，整理如下：\n\n{start}\n{body}\n{end}\n\n以上就是整理后的正文。",
         f"第一行写 {start}，最后一行写 {end}。\n</think>\n\n{start}\n{body}\n{end}",
         f"{start} 开头，{end} 结尾。先打草稿：\n{start}\n草稿\n{end}\n</think>\n{start}\n{body}\n{end}",
+        # 正式回答紧接在 </think> 后面，同一行
+        f"先打草稿：\n{start}\n草稿\n{end}\n</think>{start}\n{body}\n{end}",
+        # 结束标记又写了一遍：只认第一个
+        f"{start}\n{body}\n{end}\n{end}",
+        # 结束标记后面带着空格和 \r
+        f"{start}\n{body}\n{end} \r\n以上就是整理后的正文。",
     ):
         p, _ = _plugin_with_llm("旧的记忆\n", [answer])
         asyncio.run(_call_and_wait(p, p.append_instruction(content="喜欢猫")))

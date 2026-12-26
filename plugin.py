@@ -150,8 +150,9 @@ COMPACT_LENGTH_RETRY_RATIO = 0.8
 # 不取更高：误收有 .precompact 可以找回，误拒则会让演化指令一直压不下去。
 COMPACT_MIN_RATIO = 0.1
 
-# 写入整理只认这两个标记之间的文字：拒答、闲聊和被截断的输出凑不齐一对，麦麦写下的原文就留着
-# （追加的那段没有备份）。名字不会碰巧出现在演化指令里，也不带下划线：写 Markdown 的模型有时会给它加反斜杠。
+# 写入整理只认这两个标记之间的文字：拒答、闲聊和被截断的输出通常凑不齐一对，麦麦写下的原文就留着
+# （追加的那段没有备份）；写在两个标记之间的拒答仍会被收下。
+# 名字不会碰巧出现在演化指令里，也不带下划线：写 Markdown 的模型有时会给它加反斜杠。
 POLISH_OPEN = "<polished>"
 POLISH_CLOSE = "</polished>"
 
@@ -498,9 +499,11 @@ def _extract_llm_response(result: dict[str, Any]) -> str:
 def _polished_text(answer: str) -> str:
     """取出两个标记之间的整理结果；没有完整的一对，或中间是空的，返回空串。
 
-    思考有时混在回答里，会先提到标记，甚至先打一遍草稿：只认最后一个写在行首的开始标记，它后面要有
-    结束标记，而且结束标记之后那一行不再有字。一句话里提到两个标记因此不算一对。
+    思考有时混在回答里，会先提到标记，甚至先打一遍草稿：宿主留下的 ``</think>`` 以前的文字不看；剩下的
+    只认最后一个写在行首的开始标记，它后面要有结束标记，而且结束标记之后那一行不再有字。一句话里提到
+    两个标记因此不算一对。
     """
+    answer = answer.rpartition("</think>")[2]
     _, opened, rest = f"\n{answer}".rpartition(f"\n{POLISH_OPEN}")
     text, closed, after = rest.partition(POLISH_CLOSE)
     if not opened or not closed or after.partition("\n")[0].strip():
