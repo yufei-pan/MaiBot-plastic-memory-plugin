@@ -447,14 +447,14 @@ def _extract_llm_response(result: dict[str, Any]) -> str:
 def _polished_text(answer: str) -> str:
     """取出两个标记之间的正文；没有完整的一对，或中间是空的，返回空串。
 
-    思考有时混在回答里，会先提到标记，甚至先打一遍草稿：只认最后一个写在行首（或紧接 ``</think>``）的
-    开始标记，它后面要有结束标记，而且结束标记之后那一行不再有字；一句话里提到两个标记因此不算一对。
-    结束标记之后还有宿主留下的 ``</think>``，说明那一对是思考里的草稿；正文自己写着 ``</think>`` 不要紧。
+    思考有时混在回答里，会先提到标记，甚至先打一遍草稿：宿主留下的 ``</think>`` 以前的文字不看；剩下的
+    只认最后一个写在行首的开始标记，它后面要有结束标记，而且结束标记之后那一行不再有字。一句话里提到
+    两个标记因此不算一对。
     """
-    answer = answer.replace(f"</think>{POLISH_OPEN}", f"\n{POLISH_OPEN}")
+    answer = answer.rpartition("</think>")[2]
     _, opened, rest = f"\n{answer}".rpartition(f"\n{POLISH_OPEN}")
     text, closed, after = rest.partition(POLISH_CLOSE)
-    if not opened or not closed or "</think>" in after or after.partition("\n")[0].strip():
+    if not opened or not closed or after.partition("\n")[0].strip():
         return ""
     return text.strip()
 
@@ -1870,8 +1870,9 @@ class PlasticMemoryPlugin(MaiBotPlugin):
 
         min_chars = max(1, int(size_limit * COMPACT_MIN_RATIO))
         best = content
-        # 正文自己写着标记，结果的头尾会认错：给模型看的那份里多一个空格，意思还在
-        working = content.replace(POLISH_OPEN, "< polished>").replace(POLISH_CLOSE, "< /polished>")
+        # 正文自己写着标记或 </think>，结果的头尾会认错：给模型看的那份里把尖括号换成「」，意思还在，
+        # 也不像写坏的标签，模型不会顺手改回去
+        working = re.sub(r"<(/?polished|/think)>", r"「\1」", content)
         for attempt in range(1, self._max_compact_attempts + 1):
             prompt = _render(
                 self._compact_prompt_template,
@@ -1939,11 +1940,12 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 return len(snapshot)
 
         best = await self._compact_content_with_llm(snapshot, size_limit, scope_label)
-        if best == snapshot:
-            return len(snapshot)  # 没有可用的压缩结果，原因已记在日志里；期间被删掉的演化指令也不写回去
 
         async with store.lock:
             current = store.read()
+
+            if best == snapshot:
+                return len(current)  # 没有可用的压缩结果，原因已记在日志里；期间被删掉的演化指令也不写回去
 
             if current == snapshot:
                 # 另起一个名字：超限的覆盖随即触发压缩，用 .bak 会顶掉覆盖之前的那份

@@ -188,10 +188,7 @@ max_rewrite_attempts = 3
 
 `max_tokens` 小于 `size_limit` 时日志会告警：压缩结果可能写不完整，请调大它或调小 `size_limit`。
 
-输出写到一半被截断时没有结束标记，这次回答不算压缩结果。日志里反复出现「不算压缩结果」时，看同一行里的字符数，和 MaiBot 日志里有没有输出因达到 max_tokens 被截断的提示：
-
-- 被截断了（返回 0 字符多半是思考把 token 用完了）：填过偏小的 `compact_max_tokens` 就调大或改回 `0`；本来就是 `0` 的，换一个模型（`compact_model`）
-- 没被截断：模型在拒答，或没照写标记。换一个模型；自己改过 `compact_prompt_template` 的，看看里面有没有和标记的要求冲突的话
+输出写到一半被截断时没有结束标记，这次回答不算压缩结果。日志里反复出现「不算压缩结果」时：填过较小的 `compact_max_tokens` 的，先调大或改回 `0`；否则换一个模型（`compact_model`）；自己改过 `compact_prompt_template` 的，再看看里面有没有和标记的要求冲突的话。
 
 ---
 

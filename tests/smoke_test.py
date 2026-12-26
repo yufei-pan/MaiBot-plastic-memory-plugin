@@ -782,7 +782,7 @@ def test_note_that_names_the_marks_or_the_end_of_thinking_is_compacted() -> None
         return p._global_store.read(), _precompact(p._global_store).read_text(encoding="utf-8")
 
     compacted, before = asyncio.run(compact())
-    assert compacted.startswith("整理要用标记：\n< polished>\n正文\n< /polished>\n回复里别再漏出 </think>。记记")
+    assert compacted.startswith("整理要用标记：\n「polished」\n正文\n「/polished」\n回复里别再漏出 「/think」。记记")
     assert before == note
     print("ok: note that names the marks or the end of thinking is compacted")
 
