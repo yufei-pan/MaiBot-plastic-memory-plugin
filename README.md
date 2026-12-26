@@ -28,7 +28,7 @@ MaiBot 的记忆系统没法让麦麦在运行时反向改写自身——写一�
 > 从 v0.3.0 起 `llm_rewrite_writes` 默认 `true`。若你希望 planner 写入内容原样落盘（不经 LLM 整理），请在 `config.toml` 中显式设置 `llm_rewrite_writes = false`。
 
 **自动压缩**  
-演化指令超过字符上限时，会调用 **replyer** 模型按麦麦的人格与表达风格压缩重写。超限时 `append_instruction` / `rewrite_instruction` 会在后台异步触发压缩；也可以主动调用 `compact_instructions` 同步等待结果。插件只取模型写在 `<polished>` 与 `</polished>` 之间的文字；没有完整的一对标记（拒答、闲聊、输出被截断），或中间不到上限的 10%（一句「已完成」）时不算压缩结果，演化指令保持原样，日志里会有一行。
+演化指令超过字符上限时，会调用 **replyer** 模型按麦麦的人格与表达风格压缩重写。超限时 `append_instruction` / `rewrite_instruction` 会在后台异步触发压缩；也可以主动调用 `compact_instructions` 同步等待结果。插件只取模型写在 `<polished>` 与 `</polished>` 之间的文字：没有完整的一对标记（拒答、闲聊、输出被截断，或模型没照写标记），或中间不到上限的 10%（比如只有一句「已完成」）时，这次回答不算压缩结果，日志里会有一行；同一次压缩里已经得到较短的一份时写入那一份，否则演化指令保持原样。写在两个标记之间、够得上 10% 的拒答仍会被收下，见 [已知问题](docs/limitations.md)。
 
 **换掉之前先留一份**  
 `rewrite_instruction` 覆盖之前，原来的那份会留在旁边，名为 `<文件名>.bak`（如 `my_memory.md.bak`）；覆盖与它随后的后台整理算同一次替换，`.bak` 是覆盖之前的内容。压缩（超限自动压缩或 `compact_instructions`）换掉整份演化指令之前，原来的那份另外留成 `<文件名>.precompact`：超限的覆盖随即触发压缩时，`.bak` 仍是覆盖之前的内容。两份都只留最近一代。
@@ -153,7 +153,7 @@ max_rewrite_attempts = 3
 
 #### 压缩
 
-**`max_compact_attempts`** — 单次压缩仍超限时，最多递归重试次数。默认 `3`  
+**`max_compact_attempts`** — 一次压缩最多调用模型几次（含第一次）：结果仍超限时，拿结果接着压。默认 `3`  
 **`compact_model`** — 压缩使用的 LLM 任务名。默认 `replyer`  
 **`compact_temperature`** — 压缩采样温度。默认 `0.3`  
 **`compact_max_tokens`** — 压缩 `max_tokens`；`0` 表示自动，即 `32768`。默认 `0`  
@@ -188,7 +188,10 @@ max_rewrite_attempts = 3
 
 `max_tokens` 小于 `size_limit` 时日志会告警：压缩结果可能写不完整，请调大它或调小 `size_limit`。
 
-输出写到一半被截断时没有结束标记，不算压缩结果，演化指令保持原样；日志里反复出现「不算压缩结果」时，请调大 `compact_max_tokens`，或换一个模型（`compact_model`）。
+输出写到一半被截断时没有结束标记，这次回答不算压缩结果。日志里反复出现「不算压缩结果」时，看同一行里的字符数，和 MaiBot 日志里有没有输出因达到 max_tokens 被截断的提示：
+
+- 被截断了（返回 0 字符多半是思考把 token 用完了）：填过偏小的 `compact_max_tokens` 就调大或改回 `0`；本来就是 `0` 的，换一个模型（`compact_model`）
+- 没被截断：模型在拒答，或没照写标记。换一个模型；自己改过 `compact_prompt_template` 的，看看里面有没有和标记的要求冲突的话
 
 ---
 

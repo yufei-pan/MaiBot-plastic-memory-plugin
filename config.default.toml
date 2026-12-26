@@ -24,14 +24,15 @@ config_version = "1.6.0"
 # inject_to_planner = true
 # 是否在 replyer 回复请求中注入自我演化接口。
 # inject_to_replyer = true
-# 单次压缩中，当结果仍超过上限时允许递归重压缩的最大次数（防止死循环）。
+# 一次压缩最多调用模型几次（含第一次）：结果仍超过上限时，拿结果接着压。
 # max_compact_attempts = 3
 # 执行压缩时使用的 LLM 模型任务名；默认使用 replyer 任务的模型。
 # compact_model = "replyer"
 # 执行压缩时的采样温度。
 # compact_temperature = 0.3
 # 压缩 LLM 调用的最大 token 数；0 表示自动，即 32768（为推理模型的 reasoning token 预留空间）。
-# 若小于 size_limit 会在日志中告警。输出被截断、拒答，或连 size_limit 的 10% 都不到时不算压缩结果，演化指令保持原样。
+# 若小于 size_limit 会在日志中告警。压缩只取模型写在 <polished> 与 </polished> 之间的文字（这个要求由插件接在提示词后面）；
+# 没有完整的一对标记（多半是输出被截断或拒答），或中间不到上限的 10% 时，这次回答不算数。
 # compact_max_tokens = 0
 # append_instruction / rewrite_instruction 写入前是否经 LLM 整理 planner 原始工具参数（默认开启；v0.3.0 起，若需原样落盘请设为 false）。
 # llm_rewrite_writes = true

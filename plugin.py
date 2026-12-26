@@ -128,8 +128,6 @@ def _new_user_context_item(text: str) -> dict[str, Any]:
 
 # 后台 LLM（rewrite / compact）单次 cap.call 超时（毫秒）；实际取 max(此值, hook_timeout_ms)。
 DEFAULT_LLM_RPC_TIMEOUT_MS = 120000
-# 兼容旧常量名
-DEFAULT_REWRITE_LLM_TIMEOUT_MS = DEFAULT_LLM_RPC_TIMEOUT_MS
 
 # compact_max_tokens / rewrite_max_tokens 为 0 时用的 max_tokens。实测 32768 对推理模型的几乎所有任务都够用；
 # 再大，不少服务商会直接拒绝整个请求，压缩与整理就次次失败，演化指令只增不减。用户自己填的数原样使用。
@@ -449,14 +447,14 @@ def _extract_llm_response(result: dict[str, Any]) -> str:
 def _polished_text(answer: str) -> str:
     """取出两个标记之间的正文；没有完整的一对，或中间是空的，返回空串。
 
-    思考有时混在回答里，会先提到标记，甚至先打一遍草稿：宿主留下的 ``</think>`` 以前的文字不看；剩下的
-    只认最后一个写在行首的开始标记，它后面要有结束标记，而且结束标记之后那一行不再有字。一句话里提到
-    两个标记因此不算一对。
+    思考有时混在回答里，会先提到标记，甚至先打一遍草稿：只认最后一个写在行首（或紧接 ``</think>``）的
+    开始标记，它后面要有结束标记，而且结束标记之后那一行不再有字；一句话里提到两个标记因此不算一对。
+    结束标记之后还有宿主留下的 ``</think>``，说明那一对是思考里的草稿；正文自己写着 ``</think>`` 不要紧。
     """
-    answer = answer.rpartition("</think>")[2]
+    answer = answer.replace(f"</think>{POLISH_OPEN}", f"\n{POLISH_OPEN}")
     _, opened, rest = f"\n{answer}".rpartition(f"\n{POLISH_OPEN}")
     text, closed, after = rest.partition(POLISH_CLOSE)
-    if not opened or not closed or after.partition("\n")[0].strip():
+    if not opened or not closed or "</think>" in after or after.partition("\n")[0].strip():
         return ""
     return text.strip()
 
@@ -546,10 +544,6 @@ class NoteStore:
             _copy_into_place(self.path, self.path.with_name(f"{self.path.name}{suffix}"))
         self.write(content)
 
-    def char_count(self) -> int:
-        """返回当前演化指令的字符数。"""
-        return len(self.read())
-
 
 class MemorySectionConfig(PluginConfigBase):
     """演化指令相关配置。"""
@@ -596,7 +590,7 @@ class MemorySectionConfig(PluginConfigBase):
     max_compact_attempts: int | None = Field(
         default=None,
         json_schema_extra={"placeholder": str(DEFAULT_MAX_COMPACT_ATTEMPTS)},
-        description="单次压缩中，当结果仍超过上限时允许递归重压缩的最大次数（防止死循环）。",
+        description="一次压缩最多调用模型几次（含第一次）：结果仍超过上限时，拿结果接着压。",
     )
     compact_model: str | None = Field(
         default=None,
@@ -1876,8 +1870,8 @@ class PlasticMemoryPlugin(MaiBotPlugin):
 
         min_chars = max(1, int(size_limit * COMPACT_MIN_RATIO))
         best = content
-        # 正文自己写着标记，结果的头尾会认错：给模型看的那份里去掉
-        working = content.replace(POLISH_OPEN, "").replace(POLISH_CLOSE, "")
+        # 正文自己写着标记，结果的头尾会认错：给模型看的那份里多一个空格，意思还在
+        working = content.replace(POLISH_OPEN, "< polished>").replace(POLISH_CLOSE, "< /polished>")
         for attempt in range(1, self._max_compact_attempts + 1):
             prompt = _render(
                 self._compact_prompt_template,
@@ -1909,8 +1903,9 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             new_content = _polished_text(answer)
             if len(new_content) < min_chars:
                 self.ctx.logger.warning(
-                    "%s演化指令压缩第 %d 次返回的 %d 字符里，一对完整的标记之间只有 %d 字符（低于 %d；"
-                    "拒答、闲聊、输出被截断），不算压缩结果，停止压缩",
+                    "%s演化指令压缩第 %d 次返回 %d 字符，其中完整的一对标记之间 %d 字符（没有完整的一对记作 0），"
+                    "少于 %d：多半是拒答、闲聊、输出被截断，或模型没照写标记。不算压缩结果，停止压缩；"
+                    "反复出现时请调大 compact_max_tokens 或换模型",
                     scope_label,
                     attempt,
                     len(answer),
@@ -1944,13 +1939,13 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 return len(snapshot)
 
         best = await self._compact_content_with_llm(snapshot, size_limit, scope_label)
+        if best == snapshot:
+            return len(snapshot)  # 没有可用的压缩结果，原因已记在日志里；期间被删掉的演化指令也不写回去
 
         async with store.lock:
             current = store.read()
 
             if current == snapshot:
-                if best == snapshot:
-                    return len(snapshot)  # 没有可用的压缩结果，原因已记在日志里
                 # 另起一个名字：超限的覆盖随即触发压缩，用 .bak 会顶掉覆盖之前的那份
                 store.replace_all(best, ".precompact")
                 self.ctx.logger.info(

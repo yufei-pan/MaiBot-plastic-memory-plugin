@@ -253,7 +253,7 @@ def test_max_tokens_is_the_configured_number_or_32768() -> None:
         asyncio.run(p.compact_instructions())
         assert [request["max_tokens"] for request in requests] == [asked]
         requests.clear()
-        p._size_limit = 8192
+        p._size_limit = 3000
         asyncio.run(_call_and_wait(p, p.append_instruction(content="喜欢猫")))
         assert [request["max_tokens"] for request in requests] == [asked]
     print("ok: max_tokens is the configured number or 32768")
@@ -720,13 +720,14 @@ def test_compact_answer_that_does_not_count_changes_nothing() -> None:
     """拒答、被截断的输出、标记之间只有一句「已完成」都不是压缩结果：演化指令和上一份 .precompact 都不动。"""
     import asyncio
 
-    note = "记住小猫的名字。" * 200
+    note = f"{plastic_plugin.POLISH_OPEN}{plastic_plugin.POLISH_CLOSE}" + "记住小猫的名字。" * 200
     for answer in (
         "抱歉，我无法处理这个请求。",
         "抱歉，我无法处理这个请求。" * 40,
         "短" * 900,  # 长度合适，但看不出写没写完
         f"{plastic_plugin.POLISH_OPEN}\n" + "短" * 900,  # 写到一半断了
         _polish_answer("已完成。"),
+        _polish_answer("抱歉，我无法处理这个请求。" * 6),  # 标记之间不到上限的一成
         "",
     ):
         p, requests = _plugin_with_llm(note, [answer])
@@ -760,20 +761,62 @@ def test_compact_takes_only_what_stands_between_the_marks() -> None:
     print("ok: compact takes only what stands between the marks")
 
 
-def test_note_that_holds_the_marks_is_compacted() -> None:
-    """演化指令自己写着标记时也压得了：给模型看的那份里没有它们，换掉之前的原文留在 .precompact。"""
+def test_note_that_names_the_marks_or_the_end_of_thinking_is_compacted() -> None:
+    """演化指令自己写着标记或 ``</think>`` 时也压得了，写的话意思还在。"""
     import asyncio
 
     start, end = plastic_plugin.POLISH_OPEN, plastic_plugin.POLISH_CLOSE
-    note = f"整理要用标记：\n{start}\n正文\n{end}\n别忘了。" + "记" * 1000
-    p, requests = _plugin_with_llm(note, [_polish_answer("短" * 500)])
+    note = f"整理要用标记：\n{start}\n正文\n{end}\n回复里别再漏出 </think>。" + "记" * 1000
+
+    async def compact() -> tuple[str, str]:
+        p, _ = _plugin_with_llm(note, [])
+        p._size_limit = 1000
+
+        async def generate(**kwargs: object) -> dict[str, object]:
+            shown = str(kwargs["prompt"]).split("当前演化指令内容：\n")[1]
+            assert shown.count(start) == shown.count(end) == 1  # 只在标记的要求里
+            return {"success": True, "response": f"先想想。\n</think>{_polish_answer(shown[:200])}"}
+
+        p.ctx.llm.generate = generate
+        await p.compact_instructions()
+        return p._global_store.read(), _precompact(p._global_store).read_text(encoding="utf-8")
+
+    compacted, before = asyncio.run(compact())
+    assert compacted.startswith("整理要用标记：\n< polished>\n正文\n< /polished>\n回复里别再漏出 </think>。记记")
+    assert before == note
+    print("ok: note that names the marks or the end of thinking is compacted")
+
+
+def test_compact_next_attempt_works_on_the_result_and_keeps_the_shortest() -> None:
+    """仍超限时拿结果接着压；下一次被截断或更长时，留下已经得到的较短的一份。"""
+    import asyncio
+
+    first = "甲" * 1500
+    for later in (f"{plastic_plugin.POLISH_OPEN}\n" + "乙" * 500, _polish_answer("丙" * 1800)):
+        p, requests = _plugin_with_llm("记" * 2000, [_polish_answer(first), later])
+        p._size_limit = 1000
+        asyncio.run(p.compact_instructions())
+        second = str(requests[1]["prompt"])
+        assert first in second and "记" * 2000 not in second and plastic_plugin.POLISH_OPEN in second
+        assert p._global_store.read() == first + "\n"
+    print("ok: compact next attempt works on the result and keeps the shortest")
+
+
+def test_failed_compact_does_not_bring_back_a_deleted_note() -> None:
+    """压缩期间演化指令被删掉、压缩又没成：不把旧的那份写回去。"""
+    import asyncio
+
+    p, _ = _plugin_with_llm("记" * 2000, [])
     p._size_limit = 1000
+
+    async def generate(**_: object) -> dict[str, object]:
+        p._global_store.path.unlink()
+        return {"success": True, "response": "抱歉，我无法处理这个请求。"}
+
+    p.ctx.llm.generate = generate
     asyncio.run(p.compact_instructions())
-    prompt = str(requests[0]["prompt"])
-    assert prompt.count(start) == prompt.count(end) == 1  # 只在标记的要求里
-    assert p._global_store.read() == "短" * 500 + "\n"
-    assert _precompact(p._global_store).read_text(encoding="utf-8") == note
-    print("ok: note that holds the marks is compacted")
+    assert not p._global_store.path.exists()
+    print("ok: failed compact does not bring back a deleted note")
 
 
 def test_compact_says_when_the_note_is_still_over_the_limit() -> None:
@@ -1066,7 +1109,9 @@ def main() -> None:
     test_compact_keeps_the_note_before_it()
     test_compact_answer_that_does_not_count_changes_nothing()
     test_compact_takes_only_what_stands_between_the_marks()
-    test_note_that_holds_the_marks_is_compacted()
+    test_note_that_names_the_marks_or_the_end_of_thinking_is_compacted()
+    test_compact_next_attempt_works_on_the_result_and_keeps_the_shortest()
+    test_failed_compact_does_not_bring_back_a_deleted_note()
     test_compact_says_when_the_note_is_still_over_the_limit()
     test_rewrite_keeps_the_note_before_it()
     test_rewrite_over_the_limit_keeps_the_note_before_it()
