@@ -150,10 +150,18 @@ COMPACT_LENGTH_RETRY_RATIO = 0.8
 # 不取更高：误收有 .precompact 可以找回，误拒则会让演化指令一直压不下去。
 COMPACT_MIN_RATIO = 0.1
 
-# 写入整理返回不到被换掉那段的这一比例时不算整理结果（拒答、输出被截断），原样写入的正文留着。
-# 比压缩的高：提示词要的是「保留全部实质信息」，好的整理短不到一半；误拒只是少了润色，
-# 误收则把麦麦刚写下的话换没了，追加的那段没有备份。
-POLISH_MIN_RATIO = 0.5
+# 写入整理只认这两个标记之间的文字：拒答、闲聊和被截断的输出凑不齐一对，麦麦写下的原文就留着
+# （追加的那段没有备份）。名字不会碰巧出现在演化指令里，也不带下划线：写 Markdown 的模型有时会给它加反斜杠。
+POLISH_OPEN = "<polished>"
+POLISH_CLOSE = "</polished>"
+
+# 接在渲染好的模板后面，不写进模板：模板归用户改，也已存进许多 config.toml。
+# 标记只在句子里说，不画成样例：混进回答的思考若照抄一遍样例，就是一对假的。
+POLISH_MARKS_PROMPT = f"""
+
+（以上是要求和材料。）
+输出时把正文放在一对标记中间：第一行只写 {POLISH_OPEN} 这个标记，接着写正文，最后一行只写 {POLISH_CLOSE} 这个标记。
+程序只取两个标记之间的文字，标记本身不会保存。如果无法整理，就不要写这两个标记。"""
 
 # Host 若将来暴露 finish_reason，这些值表示输出因长度/ token 上限被截断。
 _LENGTH_FINISH_REASONS = frozenset(
@@ -485,6 +493,19 @@ def _should_retry_compact_output(
 def _extract_llm_response(result: dict[str, Any]) -> str:
     """从 LLM 结果中提取正文。"""
     return (result.get("response") or "").strip()
+
+
+def _polished_text(answer: str) -> str:
+    """取出两个标记之间的整理结果；没有完整的一对，或中间是空的，返回空串。
+
+    思考有时混在回答里，会先提到标记，甚至先打一遍草稿：只认最后一个写在行首的开始标记，它后面要有
+    结束标记，而且结束标记之后那一行不再有字。一句话里提到两个标记因此不算一对。
+    """
+    _, opened, rest = f"\n{answer}".rpartition(f"\n{POLISH_OPEN}")
+    text, closed, after = rest.partition(POLISH_CLOSE)
+    if not opened or not closed or after.partition("\n")[0].strip():
+        return ""
+    return text.strip()
 
 
 def _extract_compact_response(result: dict[str, Any]) -> str:
@@ -1498,6 +1519,10 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         raw_payload = _build_rewrite_payload(content, kwargs)
         if not raw_payload.strip():
             return raw_fallback, "", ""
+        if POLISH_OPEN in raw_payload or POLISH_CLOSE in raw_payload:
+            # 正文自己就写着标记，整理结果的头尾会认错，留下的只是一截
+            self.ctx.logger.info("写入的正文里有 %s 或 %s，不做 LLM 整理，原样保留", POLISH_OPEN, POLISH_CLOSE)
+            return raw_fallback, "", ""
 
         return raw_fallback, raw_payload, _LLM_REWRITE_ASYNC_NOTICE
 
@@ -1508,7 +1533,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         size_limit: int,
         raw_payload: str,
     ) -> str:
-        """调用 LLM 整理 planner 原始工具参数为演化指令正文。"""
+        """调用 LLM 整理 planner 原始工具参数，返回它的整个回答（正文在标记之间，见 ``_polished_text``）。"""
         nickname = await self.ctx.config.get("bot.nickname", "麦麦") or "麦麦"
         personality = await self.ctx.config.get("personality.personality", "") or ""
         reply_style = await self.ctx.config.get("personality.reply_style", "") or ""
@@ -1523,6 +1548,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
             note_scope=scope_label,
             raw_payload=raw_payload,
         )
+        prompt += POLISH_MARKS_PROMPT
 
         for attempt in range(1, self._max_rewrite_attempts + 1):
             try:
@@ -1629,22 +1655,21 @@ class PlasticMemoryPlugin(MaiBotPlugin):
 
         ``written_range`` 是刚写入的正文在快照里的起止位置，整理结果只换掉这一段；覆盖时是整份。
         """
-        polished = await self._rewrite_write_payload(tool_name, scope_label, size_limit, raw_payload)
-        if not polished.strip():
+        answer = await self._rewrite_write_payload(tool_name, scope_label, size_limit, raw_payload)
+        if not answer:
             self.ctx.logger.warning("%s演化指令后台 LLM 整理未产出内容，保留原始写入", scope_label)
             return
-        start, end = written_range
-        min_chars = max(1, int((end - start) * POLISH_MIN_RATIO))
-        if len(polished) < min_chars:
+        polished = _polished_text(answer)
+        if not polished:
             self.ctx.logger.warning(
-                "%s演化指令后台 LLM 整理只返回 %d 字符（低于 %d），不算整理结果，保留原始写入",
+                "%s演化指令后台 LLM 整理返回的 %d 字符里没有一对完整的标记，或标记之间是空的"
+                "（拒答、闲聊、输出被截断），不算整理结果，保留原始写入",
                 scope_label,
-                len(polished),
-                min_chars,
+                len(answer),
             )
             return
-        if not polished.endswith("\n"):
-            polished += "\n"
+        polished += "\n"
+        start, end = written_range
 
         async with store.lock:
             current = store.read()

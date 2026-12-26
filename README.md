@@ -22,7 +22,7 @@ MaiBot 的记忆系统没法让麦麦在运行时反向改写自身——写一�
 - `stream` → 仅当前聊天流的自我演化接口（stream id 由插件从上下文解析，**不能**指定其他聊天流）
 
 **LLM 写入整理（默认开启，后台异步）**  
-`append_instruction` / `rewrite_instruction` 默认会先将 planner 传入的正文（`content`）**原样落盘**，再在后台交给 **replyer** 模型整理并替换为演化指令正文——与超限 **compact** 相同，**不会阻塞工具返回**，因此不会触发 Host 60s 的 `plugin.invoke_tool` 超时。Host 注入的 `stream_id` 等会话上下文字段**不会**进入整理 prompt。若无实质正文则拒绝写入。后台整理失败时保留已落盘的原始正文；整理返回的内容不到被换掉那段的一半时也一样（拒答、一句「已完成」、输出被截断），日志里会有一行。可通过 `llm_rewrite_writes = false` 关闭整理，仅直写落盘。
+`append_instruction` / `rewrite_instruction` 默认会先将 planner 传入的正文（`content`）**原样落盘**，再在后台交给 **replyer** 模型整理并替换为演化指令正文——与超限 **compact** 相同，**不会阻塞工具返回**，因此不会触发 Host 60s 的 `plugin.invoke_tool` 超时。Host 注入的 `stream_id` 等会话上下文字段**不会**进入整理 prompt。若无实质正文则拒绝写入。后台整理失败时保留已落盘的原始正文。插件要求模型把结果放在 `<polished>` 与 `</polished>` 之间，只取这中间的文字：拒答、闲聊或被截断的输出没有完整的一对标记，原始正文就留着，日志里会有一行。正文自己写着这两个标记时不做整理。可通过 `llm_rewrite_writes = false` 关闭整理，仅直写落盘。
 
 > [!NOTE]
 > 从 v0.3.0 起 `llm_rewrite_writes` 默认 `true`。若你希望 planner 写入内容原样落盘（不经 LLM 整理），请在 `config.toml` 中显式设置 `llm_rewrite_writes = false`。
@@ -166,7 +166,7 @@ max_rewrite_attempts = 3
 **`rewrite_temperature`** — 写入整理采样温度。默认 `0.3`  
 **`rewrite_max_tokens`** — 写入整理 `max_tokens`；`0` 表示按对应 `size_limit × 8` 自动计算，最多 `32768`（与 compact 相同）。默认 `0`  
 **`max_rewrite_attempts`** — LLM 返回空时的重试次数；仍失败则回退原始参数合并。默认 `3`  
-**`rewrite_prompt_template`** — 写入整理时发给 LLM 的提示词模板（默认引导输出 Markdown 正文，勿用代码块包裹整篇）
+**`rewrite_prompt_template`** — 写入整理时发给 LLM 的提示词模板（默认引导输出 Markdown 正文，勿用代码块包裹整篇）。标记的要求由插件自动接在模板后面，不用写进模板
 
 ---
 

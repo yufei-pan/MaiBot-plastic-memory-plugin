@@ -693,6 +693,11 @@ def _precompact(store: plastic_plugin.NoteStore) -> Path:
     return store.path.with_name("note.md.precompact")
 
 
+def _polish_answer(text: str) -> str:
+    """守规矩的模型给出的整理结果。"""
+    return f"{plastic_plugin.POLISH_OPEN}\n{text}\n{plastic_plugin.POLISH_CLOSE}"
+
+
 async def _call_and_wait(plugin: plastic_plugin.PlasticMemoryPlugin, call) -> dict[str, str]:
     """调用工具，并等它留下的后台任务（整理、压缩）做完。"""
     import asyncio
@@ -755,10 +760,10 @@ def test_rewrite_keeps_the_note_before_it() -> None:
     """覆盖连同随后的整理算一次替换：.bak 是覆盖之前的那份，整理不会把它顶掉。"""
     import asyncio
 
-    p, requests = _plugin_with_llm("积累了很久的记忆\n", ["已完成。"])
+    p, requests = _plugin_with_llm("积累了很久的记忆\n", [_polish_answer("整理后的这一句")])
     asyncio.run(_call_and_wait(p, p.rewrite_instruction(content="只剩这一句")))
     store = p._global_store
-    assert len(requests) == 1 and store.read() == "已完成。\n"
+    assert len(requests) == 1 and store.read() == "整理后的这一句\n"
     assert _backup(store).read_text(encoding="utf-8") == "积累了很久的记忆\n"
     print("ok: rewrite keeps the note before it")
 
@@ -784,7 +789,7 @@ def test_rewrite_over_the_limit_keeps_the_note_before_it() -> None:
                 if not polish_last or store.read() != new + "\n":
                     break
                 await asyncio.sleep(0)
-            return {"success": True, "response": polish}
+            return {"success": True, "response": _polish_answer(str(polish))}
 
         p.ctx.llm.generate = generate
         await _call_and_wait(p, p.rewrite_instruction(content=new))
@@ -807,18 +812,85 @@ def test_rewrite_over_the_limit_keeps_the_note_before_it() -> None:
     print("ok: rewrite over the limit keeps the note before it")
 
 
-def test_absurdly_short_polish_answer_does_not_count() -> None:
-    """整理返回不到被换掉那段的一半（拒答）时不算：原样写入的正文留着，日志里有一行。"""
+def test_polish_without_a_complete_pair_does_not_count() -> None:
+    """拒答、闲聊、截断的输出没有一对完整的标记：原样写入的正文留着，日志里只有一行，不再问第二次。"""
     import asyncio
 
-    for raw in ("记住小猫的名字。" * 40, "记住小猫的名字。" * 4):
-        for tool, kept in (("rewrite_instruction", raw + "\n"), ("append_instruction", "旧的记忆\n" + raw + "\n")):
-            p, _ = _plugin_with_llm("旧的记忆\n", ["抱歉，我无法处理这个请求。"])
-            with _captured_log() as lines:
-                asyncio.run(_call_and_wait(p, getattr(p, tool)(content=raw)))
-            assert p._global_store.read() == kept
-            assert any("不算整理结果" in line for line in lines)
-    print("ok: absurdly short polish answer does not count")
+    start, end = plastic_plugin.POLISH_OPEN, plastic_plugin.POLISH_CLOSE
+    answers = (
+        "抱歉，我无法处理这个请求。",
+        "抱歉，我无法处理这个请求。" * 30,
+        "已完成。",
+        f"抱歉，我不能把正文放在 {start} 和 {end} 之间。",
+        f"抱歉，我不会用这一对标记：{start} 和 {end}",
+        f"抱歉，我不能照做：\n{start} 和 {end} 之间没有可写的内容。",
+        f"{start}\n记住小猫的",
+        f"要放在 {start} 和 {end} 之间。\n先打草稿：\n{start}\n草稿\n{end}\n正式的：\n{start}\n记住小猫的",
+        f"{start}\n\n{end}",
+        f"{start}{end}",
+        f"记住小猫的名字。\n{end}",
+    )
+    for answer in answers:
+        # 比拒答短的、差不多长的、长得多的
+        for raw in ("喜欢猫", "记住小猫的名字。" * 4, "记住小猫的名字。" * 40):
+            for tool, kept in (("rewrite_instruction", raw + "\n"), ("append_instruction", "旧的记忆\n" + raw + "\n")):
+                p, requests = _plugin_with_llm("旧的记忆\n", [answer])
+                with _captured_log() as lines:
+                    asyncio.run(_call_and_wait(p, getattr(p, tool)(content=raw)))
+                assert p._global_store.read() == kept, answer
+                assert len(lines) == 1 and "不算整理结果" in lines[0], lines
+                assert len(requests) == 1
+    print("ok: polish without a complete pair does not count")
+
+
+def test_polish_takes_only_what_stands_between_the_marks() -> None:
+    """标记外面的话、代码块围栏、思考里提到的标记和草稿都不会写进演化指令。"""
+    import asyncio
+
+    start, end = plastic_plugin.POLISH_OPEN, plastic_plugin.POLISH_CLOSE
+    body = "## 喜好\n\n- 喜欢猫"
+    for answer in (
+        f"{start}\n{body}\n{end}",
+        f"{start}{body}{end}",
+        f"{start}\r\n\r\n  {body}  \r\n{end}\r\n",
+        f"```markdown\n{start}\n{body}\n{end}\n```",
+        f"好的，整理如下：\n\n{start}\n{body}\n{end}\n\n以上就是整理后的正文。",
+        f"第一行写 {start}，最后一行写 {end}。\n</think>\n\n{start}\n{body}\n{end}",
+        f"{start} 开头，{end} 结尾。先打草稿：\n{start}\n草稿\n{end}\n</think>\n{start}\n{body}\n{end}",
+    ):
+        p, _ = _plugin_with_llm("旧的记忆\n", [answer])
+        asyncio.run(_call_and_wait(p, p.append_instruction(content="喜欢猫")))
+        assert p._global_store.read() == f"旧的记忆\n{body}\n\n", answer
+    print("ok: polish takes only what stands between the marks")
+
+
+def test_polish_prompt_names_the_marks_after_any_template() -> None:
+    """标记的要求接在模板后面：用户自己改过的模板也有，模板本身不动。"""
+    import asyncio
+
+    p, requests = _plugin_with_llm("", [_polish_answer("整理后")])
+    p._rewrite_prompt_template = "我自己的模板：{raw_payload}"
+    asyncio.run(_call_and_wait(p, p.append_instruction(content="喜欢猫")))
+    template, marks = str(requests[0]["prompt"]).split("content: 喜欢猫")
+    assert template == "我自己的模板："
+    assert plastic_plugin.POLISH_OPEN in marks and plastic_plugin.POLISH_CLOSE in marks
+    assert "polished" not in plastic_plugin.DEFAULT_REWRITE_PROMPT_TEMPLATE
+    print("ok: polish prompt names the marks after any template")
+
+
+def test_text_that_holds_the_marks_is_not_polished() -> None:
+    """正文自己写着标记时分不清头尾：不问模型，原样留着，也不说后台会整理。"""
+    import asyncio
+
+    start, end = plastic_plugin.POLISH_OPEN, plastic_plugin.POLISH_CLOSE
+    for raw in (f"整理要用标记：\n{start}\n正文\n{end}\n别忘了", f"只有开始 {start}", f"只有结束 {end}"):
+        p, requests = _plugin_with_llm("旧的记忆\n", [_polish_answer(raw)])
+        with _captured_log() as lines:
+            result = asyncio.run(_call_and_wait(p, p.append_instruction(content=raw)))
+        assert p._global_store.read() == f"旧的记忆\n{raw}\n"
+        assert not requests and "整理" not in result["content"]
+        assert len(lines) == 1
+    print("ok: text that holds the marks is not polished")
 
 
 def _set_chat_folder(plugin: plastic_plugin.PlasticMemoryPlugin, folder: str) -> None:
@@ -932,7 +1004,7 @@ def test_polish_replaces_the_appended_piece() -> None:
     import asyncio
 
     async def append(note: str, **arguments: str) -> str:
-        p, _ = _plugin_with_llm(note, ["整理后"])
+        p, _ = _plugin_with_llm(note, [_polish_answer("整理后")])
         await _call_and_wait(p, p.append_instruction(**arguments))
         return p._global_store.read()
 
@@ -956,7 +1028,10 @@ def main() -> None:
     test_compact_says_when_the_note_is_still_over_the_limit()
     test_rewrite_keeps_the_note_before_it()
     test_rewrite_over_the_limit_keeps_the_note_before_it()
-    test_absurdly_short_polish_answer_does_not_count()
+    test_polish_without_a_complete_pair_does_not_count()
+    test_polish_takes_only_what_stands_between_the_marks()
+    test_polish_prompt_names_the_marks_after_any_template()
+    test_text_that_holds_the_marks_is_not_polished()
     test_failed_write_keeps_note()
     test_undecodable_note_is_read_and_kept()
     test_instruction_write_feedback()
