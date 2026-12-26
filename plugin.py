@@ -1906,7 +1906,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 self.ctx.logger.warning(
                     "%s演化指令压缩第 %d 次返回 %d 字符，其中完整的一对标记之间 %d 字符（没有完整的一对记作 0），"
                     "少于 %d：多半是拒答、闲聊、输出被截断，或模型没照写标记。不算压缩结果，停止压缩；"
-                    "反复出现时请调大 compact_max_tokens 或换模型",
+                    "反复出现时：填过较小的 compact_max_tokens 就调大或改回 0，否则换模型",
                     scope_label,
                     attempt,
                     len(answer),
