@@ -814,8 +814,9 @@ def test_failed_compact_does_not_bring_back_a_deleted_note() -> None:
         return {"success": True, "response": "抱歉，我无法处理这个请求。"}
 
     p.ctx.llm.generate = generate
-    asyncio.run(p.compact_instructions())
+    message = asyncio.run(p.compact_instructions())["content"]
     assert not p._global_store.path.exists()
+    assert "当前 0 字符" in message, message  # 说的是文件现在的字数
     print("ok: failed compact does not bring back a deleted note")
 
 
