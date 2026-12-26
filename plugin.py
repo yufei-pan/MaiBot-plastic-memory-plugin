@@ -131,27 +131,18 @@ DEFAULT_LLM_RPC_TIMEOUT_MS = 120000
 # 兼容旧常量名
 DEFAULT_REWRITE_LLM_TIMEOUT_MS = DEFAULT_LLM_RPC_TIMEOUT_MS
 
-# compact_max_tokens = 0 时，自动 max_tokens = size_limit * 此倍数（推理模型会消耗大量 reasoning token）。
-AUTO_COMPACT_MAX_TOKENS_MULTIPLIER = 8
+# compact_max_tokens / rewrite_max_tokens 为 0 时用的 max_tokens。实测 32768 对推理模型的几乎所有任务都够用；
+# 再大，不少服务商会直接拒绝整个请求，压缩与整理就次次失败，演化指令只增不减。用户自己填的数原样使用。
+AUTO_MAX_TOKENS = 32768
 
-# 自动得出的 max_tokens（含重试时的翻倍）最多到这里。实测 32768 对推理模型的几乎所有任务都够用；
-# 再大，不少服务商会直接拒绝整个请求，压缩与整理就次次失败，演化指令只增不减。用户自己填的数不受限。
-AUTO_MAX_TOKENS_CEILING = 32768
-
-# 单次压缩 LLM 调用链：首次请求 + 最多 MAX_COMPACT_LENGTH_RETRIES 次翻倍重试 = 最多 4 次调用。
-MAX_COMPACT_LENGTH_RETRIES = 3
-
-# 若返回演化指令字符数低于 size_limit 的这一比例，视为可能被长度截断并触发翻倍重试。
-COMPACT_LENGTH_RETRY_RATIO = 0.8
-
-# 低于 size_limit 这一比例的返回不算压缩结果（拒答、一句「已完成」），演化指令保持原样。
+# 标记之间低于 size_limit 这一比例的返回不算压缩结果（一句「已完成」），演化指令保持原样。
 # 提示词要的是「压到 size_limit 以内并尽量保留关键信息」，剩不到一成就是把九成以上丢了；
 # 拒答按几十到两百字估，默认两档上限的一成是 409 与 819 字符，拦得住。
 # 不取更高：误收有 .precompact 可以找回，误拒则会让演化指令一直压不下去。
 COMPACT_MIN_RATIO = 0.1
 
-# 写入整理只认这两个标记之间的文字：拒答、闲聊和被截断的输出通常凑不齐一对，麦麦写下的原文就留着
-# （追加的那段没有备份）；写在两个标记之间的拒答仍会被收下。
+# 写入整理与压缩只认这两个标记之间的文字：拒答、闲聊和被截断的输出通常凑不齐一对，原来的正文就留着
+# （宿主不把 finish_reason 交给插件，输出断没断只能这样看出来）；写在两个标记之间的拒答仍会被收下。
 # 名字不会碰巧出现在演化指令里，也不带下划线：写 Markdown 的模型有时会给它加反斜杠。
 POLISH_OPEN = "<polished>"
 POLISH_CLOSE = "</polished>"
@@ -163,16 +154,6 @@ POLISH_MARKS_PROMPT = f"""
 （以上是要求和材料。）
 输出时把正文放在一对标记中间：第一行只写 {POLISH_OPEN} 这个标记，接着写正文，最后一行只写 {POLISH_CLOSE} 这个标记。
 程序只取两个标记之间的文字，标记本身不会保存。如果无法整理，就不要写这两个标记。"""
-
-# Host 若将来暴露 finish_reason，这些值表示输出因长度/ token 上限被截断。
-_LENGTH_FINISH_REASONS = frozenset(
-    {
-        "length",
-        "max_tokens",
-        "max_output_tokens",
-        "content_filter_length",
-    }
-)
 
 # 默认的压缩提示词模板，可在 config.toml 中覆盖。
 # 占位符：{nickname}、{personality}、{reply_style}、{note_scope}、{size_limit}、{used}、{note}
@@ -455,40 +436,9 @@ def _apply_append_to_note(
     return new_content, None, insert_at
 
 
-def _resolve_max_tokens(configured: int, size_limit: int) -> int:
-    """解析压缩与写入整理调用的 max_tokens。
-
-    configured 为 0 时自动取 ``size_limit * AUTO_COMPACT_MAX_TOKENS_MULTIPLIER``（为 reasoning token
-    与接近 size_limit 的正文输出预留空间），不超过 ``AUTO_MAX_TOKENS_CEILING``。
-    """
-    if configured > 0:
-        return configured
-    return min(size_limit * AUTO_COMPACT_MAX_TOKENS_MULTIPLIER, AUTO_MAX_TOKENS_CEILING)
-
-
-def _should_retry_compact_output(
-    result: dict[str, Any],
-    content: str,
-    size_limit: int,
-) -> bool:
-    """判断压缩输出是否可能因长度/token 上限被截断，从而需要翻倍 max_tokens 重试。
-
-    优先读取 Host 返回的 ``finish_reason``；否则若返回演化指令字符数低于
-    ``size_limit * COMPACT_LENGTH_RETRY_RATIO``，视为可能被截断。
-    """
-    finish_reason = str(result.get("finish_reason") or "").strip().lower()
-    if finish_reason:
-        if finish_reason in _LENGTH_FINISH_REASONS:
-            return True
-        if "max_token" in finish_reason or finish_reason.endswith("_length"):
-            return True
-        return False
-
-    if size_limit <= 0:
-        return False
-
-    min_expected_chars = int(size_limit * COMPACT_LENGTH_RETRY_RATIO)
-    return len(content) < min_expected_chars
+def _resolve_max_tokens(configured: int) -> int:
+    """压缩与写入整理调用的 max_tokens：填了就用填的数，0 表示自动。"""
+    return configured if configured > 0 else AUTO_MAX_TOKENS
 
 
 def _extract_llm_response(result: dict[str, Any]) -> str:
@@ -497,7 +447,7 @@ def _extract_llm_response(result: dict[str, Any]) -> str:
 
 
 def _polished_text(answer: str) -> str:
-    """取出两个标记之间的整理结果；没有完整的一对，或中间是空的，返回空串。
+    """取出两个标记之间的正文；没有完整的一对，或中间是空的，返回空串。
 
     思考有时混在回答里，会先提到标记，甚至先打一遍草稿：宿主留下的 ``</think>`` 以前的文字不看；剩下的
     只认最后一个写在行首的开始标记，它后面要有结束标记，而且结束标记之后那一行不再有字。一句话里提到
@@ -509,11 +459,6 @@ def _polished_text(answer: str) -> str:
     if not opened or not closed or after.partition("\n")[0].strip():
         return ""
     return text.strip()
-
-
-def _extract_compact_response(result: dict[str, Any]) -> str:
-    """从 LLM 结果中提取压缩后的演化指令正文。"""
-    return _extract_llm_response(result)
 
 
 def _is_rpc_timeout(exc: BaseException) -> bool:
@@ -667,7 +612,7 @@ class MemorySectionConfig(PluginConfigBase):
         default=None,
         json_schema_extra={"placeholder": str(DEFAULT_COMPACT_MAX_TOKENS)},
         description=(
-            "压缩 LLM 调用的最大 token 数；0 表示自动按 size_limit 的八倍计算，最多 32768"
+            "压缩 LLM 调用的最大 token 数；0 表示自动，即 32768"
             "（为推理模型的 reasoning token 预留空间）。"
             "若小于 size_limit 会在日志中告警。"
         ),
@@ -741,7 +686,7 @@ class MemorySectionConfig(PluginConfigBase):
         default=None,
         json_schema_extra={"placeholder": str(DEFAULT_REWRITE_MAX_TOKENS)},
         description=(
-            "写入整理 LLM 调用的最大 token 数；0 表示自动按对应 size_limit 的八倍计算，最多 32768"
+            "写入整理 LLM 调用的最大 token 数；0 表示自动，即 32768"
             "（与 compact_max_tokens 相同，为 reasoning token 预留空间）。"
         ),
     )
@@ -1533,14 +1478,13 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         self,
         tool_name: str,
         scope_label: str,
-        size_limit: int,
         raw_payload: str,
     ) -> str:
         """调用 LLM 整理 planner 原始工具参数，返回它的整个回答（正文在标记之间，见 ``_polished_text``）。"""
         nickname = await self.ctx.config.get("bot.nickname", "麦麦") or "麦麦"
         personality = await self.ctx.config.get("personality.personality", "") or ""
         reply_style = await self.ctx.config.get("personality.reply_style", "") or ""
-        max_tokens = _resolve_max_tokens(self._rewrite_max_tokens, size_limit)
+        max_tokens = _resolve_max_tokens(self._rewrite_max_tokens)
         rewrite_timeout_ms = max(self._hook_timeout_ms, self._llm_rpc_timeout_ms)
         prompt = _render(
             self._rewrite_prompt_template,
@@ -1658,7 +1602,7 @@ class PlasticMemoryPlugin(MaiBotPlugin):
 
         ``written_range`` 是刚写入的正文在快照里的起止位置，整理结果只换掉这一段；覆盖时是整份。
         """
-        answer = await self._rewrite_write_payload(tool_name, scope_label, size_limit, raw_payload)
+        answer = await self._rewrite_write_payload(tool_name, scope_label, raw_payload)
         if not answer:
             self.ctx.logger.warning("%s演化指令后台 LLM 整理未产出内容，保留原始写入", scope_label)
             return
@@ -1915,71 +1859,13 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         except Exception as exc:
             self.ctx.logger.warning("%s演化指令后台压缩失败: %s", scope_label, exc, exc_info=True)
 
-    async def _generate_compact_llm(self, prompt: str, max_tokens: int, size_limit: int) -> dict[str, Any]:
-        """调用 LLM 执行压缩；必要时翻倍 max_tokens 重试，并在多次结果中取最长演化指令。"""
-        current_max = max_tokens
-        ceiling = max(max_tokens, AUTO_MAX_TOKENS_CEILING)
-        collected: list[tuple[dict[str, Any], str]] = []
-        result: dict[str, Any] = {"success": False, "response": ""}
-        compact_timeout_ms = max(self._hook_timeout_ms, self._llm_rpc_timeout_ms)
-
-        for call_index in range(MAX_COMPACT_LENGTH_RETRIES + 1):
-            result = await self._llm_generate(
-                prompt,
-                self._compact_model,
-                temperature=self._compact_temperature,
-                max_tokens=current_max,
-                timeout_ms=compact_timeout_ms,
-            )
-            content = _extract_compact_response(result)
-            if result.get("success") and content:
-                collected.append((result, content))
-
-            if call_index >= MAX_COMPACT_LENGTH_RETRIES:
-                break
-            if not result.get("success"):
-                break
-            if not _should_retry_compact_output(result, content, size_limit):
-                break
-
-            next_max = min(current_max * 2, ceiling)
-            if next_max <= current_max:
-                break  # 已经到顶，原样再发一遍同样的请求没有意义
-            self.ctx.logger.info(
-                "演化指令压缩输出可能因长度触顶被截断"
-                "（finish_reason=%s, 返回 %d 字符, 阈值 %d 字符, max_tokens=%d），"
-                "以 max_tokens=%d 重试（第 %d/%d 次）",
-                result.get("finish_reason") or "未提供/启发式",
-                len(content),
-                int(size_limit * COMPACT_LENGTH_RETRY_RATIO),
-                current_max,
-                next_max,
-                call_index + 1,
-                MAX_COMPACT_LENGTH_RETRIES,
-            )
-            current_max = next_max
-
-        if collected:
-            best_result, best_content = max(collected, key=lambda item: len(item[1]))
-            if len(collected) > 1:
-                self.ctx.logger.info(
-                    "演化指令压缩在 %d 次调用后选用最长响应（%d 字符）",
-                    len(collected),
-                    len(best_content),
-                )
-            merged = dict(best_result)
-            merged["response"] = best_content
-            return merged
-
-        return result
-
     async def _compact_content_with_llm(self, content: str, size_limit: int, scope_label: str) -> str:
         """在锁外对快照内容执行 LLM 压缩，返回压缩结果（不写入存储）；没有可用的结果时原样返回。"""
         nickname = await self.ctx.config.get("bot.nickname", "麦麦") or "麦麦"
         personality = await self.ctx.config.get("personality.personality", "") or ""
         reply_style = await self.ctx.config.get("personality.reply_style", "") or ""
 
-        max_tokens = _resolve_max_tokens(self._compact_max_tokens, size_limit)
+        max_tokens = _resolve_max_tokens(self._compact_max_tokens)
         if max_tokens < size_limit:
             self.ctx.logger.warning(
                 "%s演化指令压缩 max_tokens(%d) 小于 size_limit(%d)，可能无法压缩到目标长度",
@@ -1990,7 +1876,8 @@ class PlasticMemoryPlugin(MaiBotPlugin):
 
         min_chars = max(1, int(size_limit * COMPACT_MIN_RATIO))
         best = content
-        working = content
+        # 正文自己写着标记，结果的头尾会认错：给模型看的那份里去掉
+        working = content.replace(POLISH_OPEN, "").replace(POLISH_CLOSE, "")
         for attempt in range(1, self._max_compact_attempts + 1):
             prompt = _render(
                 self._compact_prompt_template,
@@ -2002,7 +1889,13 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 used=len(working),
                 note=working,
             )
-            result = await self._generate_compact_llm(prompt, max_tokens, size_limit)
+            result = await self._llm_generate(
+                prompt + POLISH_MARKS_PROMPT,
+                self._compact_model,
+                temperature=self._compact_temperature,
+                max_tokens=max_tokens,
+                timeout_ms=max(self._hook_timeout_ms, self._llm_rpc_timeout_ms),
+            )
             if not result.get("success"):
                 self.ctx.logger.warning(
                     "%s演化指令压缩第 %d 次 LLM 调用失败: %s",
@@ -2012,12 +1905,15 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 )
                 break
 
-            new_content = _extract_compact_response(result)
+            answer = _extract_llm_response(result)
+            new_content = _polished_text(answer)
             if len(new_content) < min_chars:
                 self.ctx.logger.warning(
-                    "%s演化指令压缩第 %d 次只返回 %d 字符（低于 %d），不算压缩结果，停止压缩",
+                    "%s演化指令压缩第 %d 次返回的 %d 字符里，一对完整的标记之间只有 %d 字符（低于 %d；"
+                    "拒答、闲聊、输出被截断），不算压缩结果，停止压缩",
                     scope_label,
                     attempt,
+                    len(answer),
                     len(new_content),
                     min_chars,
                 )

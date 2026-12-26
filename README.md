@@ -28,7 +28,7 @@ MaiBot 的记忆系统没法让麦麦在运行时反向改写自身——写一�
 > 从 v0.3.0 起 `llm_rewrite_writes` 默认 `true`。若你希望 planner 写入内容原样落盘（不经 LLM 整理），请在 `config.toml` 中显式设置 `llm_rewrite_writes = false`。
 
 **自动压缩**  
-演化指令超过字符上限时，会调用 **replyer** 模型按麦麦的人格与表达风格压缩重写。超限时 `append_instruction` / `rewrite_instruction` 会在后台异步触发压缩；也可以主动调用 `compact_instructions` 同步等待结果。返回的内容不到上限的 10%（拒答、一句「已完成」）时不算压缩结果，演化指令保持原样，日志里会有一行。
+演化指令超过字符上限时，会调用 **replyer** 模型按麦麦的人格与表达风格压缩重写。超限时 `append_instruction` / `rewrite_instruction` 会在后台异步触发压缩；也可以主动调用 `compact_instructions` 同步等待结果。插件只取模型写在 `<polished>` 与 `</polished>` 之间的文字；没有完整的一对标记（拒答、闲聊、输出被截断），或中间不到上限的 10%（一句「已完成」）时不算压缩结果，演化指令保持原样，日志里会有一行。
 
 **换掉之前先留一份**  
 `rewrite_instruction` 覆盖之前，原来的那份会留在旁边，名为 `<文件名>.bak`（如 `my_memory.md.bak`）；覆盖与它随后的后台整理算同一次替换，`.bak` 是覆盖之前的内容。压缩（超限自动压缩或 `compact_instructions`）换掉整份演化指令之前，原来的那份另外留成 `<文件名>.precompact`：超限的覆盖随即触发压缩时，`.bak` 仍是覆盖之前的内容。两份都只留最近一代。
@@ -120,13 +120,13 @@ hook_timeout_ms = 60000
 max_compact_attempts = 3
 compact_model = "replyer"
 compact_temperature = 0.3
-compact_max_tokens = 0          # 0 = size_limit × 8，最多 32768
+compact_max_tokens = 0          # 0 = 自动，即 32768
 
 # ── 写入整理 ──
 llm_rewrite_writes = true
 rewrite_model = "replyer"
 rewrite_temperature = 0.3
-rewrite_max_tokens = 0          # 0 = size_limit × 8，最多 32768
+rewrite_max_tokens = 0          # 0 = 自动，即 32768
 max_rewrite_attempts = 3
 # 占位符：{nickname} {personality} {reply_style} {note_scope} {size_limit} {used} {note}
 # compact_prompt_template = """..."""
@@ -156,15 +156,15 @@ max_rewrite_attempts = 3
 **`max_compact_attempts`** — 单次压缩仍超限时，最多递归重试次数。默认 `3`  
 **`compact_model`** — 压缩使用的 LLM 任务名。默认 `replyer`  
 **`compact_temperature`** — 压缩采样温度。默认 `0.3`  
-**`compact_max_tokens`** — 压缩 `max_tokens`；`0` 表示按对应 `size_limit × 8` 自动计算，最多 `32768`。默认 `0`  
-**`compact_prompt_template`** — 压缩时发给 LLM 的提示词模板（默认引导输出精炼 Markdown，保留标题/列表结构）
+**`compact_max_tokens`** — 压缩 `max_tokens`；`0` 表示自动，即 `32768`。默认 `0`  
+**`compact_prompt_template`** — 压缩时发给 LLM 的提示词模板（默认引导输出精炼 Markdown，保留标题/列表结构）。标记的要求由插件自动接在模板后面，不用写进模板
 
 #### 写入整理
 
 **`llm_rewrite_writes`** — `append_instruction` / `rewrite_instruction` 写入前是否经 LLM 整理。默认 `true`（v0.3.0 起；升级后行为变化，若需原样落盘请设为 `false`）  
 **`rewrite_model`** — 写入整理使用的 LLM 任务名。默认 `replyer`  
 **`rewrite_temperature`** — 写入整理采样温度。默认 `0.3`  
-**`rewrite_max_tokens`** — 写入整理 `max_tokens`；`0` 表示按对应 `size_limit × 8` 自动计算，最多 `32768`（与 compact 相同）。默认 `0`  
+**`rewrite_max_tokens`** — 写入整理 `max_tokens`；`0` 表示自动，即 `32768`（与 compact 相同）。默认 `0`  
 **`max_rewrite_attempts`** — LLM 返回空时的重试次数；仍失败则回退原始参数合并。默认 `3`  
 **`rewrite_prompt_template`** — 写入整理时发给 LLM 的提示词模板（默认引导输出 Markdown 正文，勿用代码块包裹整篇）。标记的要求由插件自动接在模板后面，不用写进模板
 
@@ -181,23 +181,14 @@ max_rewrite_attempts = 3
 
 压缩时会读取 `bot.nickname`、`personality.personality`、`personality.reply_style`，让 LLM 以麦麦的身份重写演化指令。
 
-### 压缩时的 `max_tokens` 与重试
+### 压缩时的 `max_tokens`
 
-```toml
-compact_max_tokens = 0   # 默认：初始 max_tokens = size_limit × 8，最多 32768
-```
+- **`compact_max_tokens = 0`** — 自动，即 `32768`：给推理模型的 reasoning token 留足余量；再大，不少服务商会拒绝整个请求
+- **`compact_max_tokens > 0`** — 原样使用你填的数。模型的输出上限低于 `32768` 而请求被拒时，填它的真实上限（`rewrite_max_tokens` 同理）
 
-- **`compact_max_tokens = 0`** — 为推理模型的 reasoning token 留余量，自动按 `size_limit × 8` 计算，最多 `32768`：再大，不少服务商会拒绝整个请求
-- **`compact_max_tokens > 0`** — 使用固定值。模型的输出上限低于 `32768` 而请求被拒时，填它的真实上限（`rewrite_max_tokens` 同理）
+`max_tokens` 小于 `size_limit` 时日志会告警：压缩结果可能写不完整，请调大它或调小 `size_limit`。
 
-两种情况下，`max_tokens` 小于 `size_limit` 时日志都会告警：压缩结果可能写不完整，请调大它或调小 `size_limit`。
-
-**长度触顶重试** — 每次压缩后判断是否可能被截断：
-
-- 优先看 Host 返回的 `finish_reason`
-- 若无该字段：返回字符数 **< `size_limit` 的 80%** 时视为可能被截断
-
-需要重试时，临时将 `max_tokens` 翻倍（最多到 `32768`；你填的数更大时最多到你填的数；已经到顶就不再重试），最多重试 **3** 次（加首次共 **4** 次调用），最终取**最长**的那次响应写入。
+输出写到一半被截断时没有结束标记，不算压缩结果，演化指令保持原样；日志里反复出现「不算压缩结果」时，请调大 `compact_max_tokens`，或换一个模型（`compact_model`）。
 
 ---
 

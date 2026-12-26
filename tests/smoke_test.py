@@ -242,32 +242,21 @@ def test_legacy_compact_model_follows_replyer() -> None:
     print("ok: legacy compact_model planner follows replyer")
 
 
-def test_automatic_max_tokens_has_a_ceiling() -> None:
-    """自动值是 size_limit 的八倍，最多 32768；用户自己填的数原样使用。"""
-    assert plastic_plugin._resolve_max_tokens(0, 2048) == 2048 * 8
-    assert plastic_plugin._resolve_max_tokens(0, 4096) == 32768
-    assert plastic_plugin._resolve_max_tokens(0, 8192) == 32768
-    assert plastic_plugin._resolve_max_tokens(12000, 8192) == 12000
-    assert plastic_plugin._resolve_max_tokens(65536, 8192) == 65536
-    print("ok: automatic max_tokens has a ceiling")
-
-
-def test_compact_retries_stay_under_the_ceiling() -> None:
-    """重试时的翻倍不越过上限，用户填得更高时不越过用户的数；到顶后不再用同一个数重试。"""
+def test_max_tokens_is_the_configured_number_or_32768() -> None:
+    """压缩与整理：没填就是 32768，填了就原样用；结果不能用时不换个数再问。"""
     import asyncio
 
-    def asked(configured: int) -> list[object]:
-        # 每次都只返回上限的一半：像是被截断，于是一路重试到底
-        p, requests = _plugin_with_llm("记" * 2000, ["短" * 500])
+    for configured, asked in ((0, 32768), (12000, 12000), (65536, 65536)):
+        p, requests = _plugin_with_llm("记" * 2000, ["没有标记的回答"])
         p._size_limit = 1000
-        p._compact_max_tokens = configured
+        p._compact_max_tokens = p._rewrite_max_tokens = configured
         asyncio.run(p.compact_instructions())
-        return [request["max_tokens"] for request in requests]
-
-    assert asked(0) == [8000, 16000, 32000, 32768]
-    assert asked(30000) == [30000, 32768]
-    assert asked(50000) == [50000]
-    print("ok: compact retries stay under the ceiling")
+        assert [request["max_tokens"] for request in requests] == [asked]
+        requests.clear()
+        p._size_limit = 8192
+        asyncio.run(_call_and_wait(p, p.append_instruction(content="喜欢猫")))
+        assert [request["max_tokens"] for request in requests] == [asked]
+    print("ok: max_tokens is the configured number or 32768")
 
 
 def test_build_rewrite_payload_excludes_host_context() -> None:
@@ -712,7 +701,7 @@ def test_compact_keeps_the_note_before_it() -> None:
     """压缩结果换掉整份演化指令之前，原样留成一份 .precompact，只留一代；.bak 不归压缩管。"""
     import asyncio
 
-    p, _ = _plugin_with_llm("旧" * 200 + "\n", ["新" * 90, "更新" * 45])
+    p, _ = _plugin_with_llm("旧" * 200 + "\n", [_polish_answer("新" * 90), _polish_answer("更新" * 45)])
     p._size_limit = 100
     store = p._global_store
     asyncio.run(p.compact_instructions())
@@ -727,28 +716,71 @@ def test_compact_keeps_the_note_before_it() -> None:
     print("ok: compact keeps the note before it")
 
 
-def test_absurdly_short_compact_answer_does_not_count() -> None:
-    """拒答或一句「已完成」不是压缩结果：演化指令和上一份 .precompact 都不动，日志里有一行。"""
+def test_compact_answer_that_does_not_count_changes_nothing() -> None:
+    """拒答、被截断的输出、标记之间只有一句「已完成」都不是压缩结果：演化指令和上一份 .precompact 都不动。"""
     import asyncio
 
     note = "记住小猫的名字。" * 200
-    p, _ = _plugin_with_llm(note, ["抱歉，我无法处理这个请求。"])
+    for answer in (
+        "抱歉，我无法处理这个请求。",
+        "抱歉，我无法处理这个请求。" * 40,
+        "短" * 900,  # 长度合适，但看不出写没写完
+        f"{plastic_plugin.POLISH_OPEN}\n" + "短" * 900,  # 写到一半断了
+        _polish_answer("已完成。"),
+        "",
+    ):
+        p, requests = _plugin_with_llm(note, [answer])
+        p._size_limit = 1000
+        store = p._global_store
+        _precompact(store).write_text("上一份\n", encoding="utf-8")
+        with _captured_log() as lines:
+            message = asyncio.run(p.compact_instructions())["content"]
+        assert "没有压成，内容未改动" in message, message
+        assert store.read() == note
+        assert _precompact(store).read_text(encoding="utf-8") == "上一份\n"
+        assert len(lines) == 1 and "不算压缩结果" in lines[0], lines
+        assert len(requests) == 1
+    print("ok: compact answer that does not count changes nothing")
+
+
+def test_compact_takes_only_what_stands_between_the_marks() -> None:
+    """标记外面的话不写进演化指令；压得很短的好结果一次就收下；自己改过的模板后面也有标记的要求。"""
+    import asyncio
+
+    p, requests = _plugin_with_llm("旧" * 2000, [f"好的，压缩如下：\n\n{_polish_answer('新' * 150)}\n\n以上就是结果。"])
     p._size_limit = 1000
-    store = p._global_store
-    _precompact(store).write_text("上一份\n", encoding="utf-8")
-    with _captured_log() as lines:
-        asyncio.run(p.compact_instructions())
-    assert store.read() == note
-    assert _precompact(store).read_text(encoding="utf-8") == "上一份\n"
-    assert any("不算压缩结果" in line for line in lines)
-    print("ok: absurdly short compact answer does not count")
+    p._compact_prompt_template = "我自己的模板：{note}"
+    asyncio.run(p.compact_instructions())
+    assert p._global_store.read() == "新" * 150 + "\n"
+    assert len(requests) == 1
+    template, marks = str(requests[0]["prompt"]).split("旧" * 2000)
+    assert template == "我自己的模板："
+    assert plastic_plugin.POLISH_OPEN in marks and plastic_plugin.POLISH_CLOSE in marks
+    assert "polished" not in plastic_plugin.DEFAULT_COMPACT_PROMPT_TEMPLATE
+    print("ok: compact takes only what stands between the marks")
+
+
+def test_note_that_holds_the_marks_is_compacted() -> None:
+    """演化指令自己写着标记时也压得了：给模型看的那份里没有它们，换掉之前的原文留在 .precompact。"""
+    import asyncio
+
+    start, end = plastic_plugin.POLISH_OPEN, plastic_plugin.POLISH_CLOSE
+    note = f"整理要用标记：\n{start}\n正文\n{end}\n别忘了。" + "记" * 1000
+    p, requests = _plugin_with_llm(note, [_polish_answer("短" * 500)])
+    p._size_limit = 1000
+    asyncio.run(p.compact_instructions())
+    prompt = str(requests[0]["prompt"])
+    assert prompt.count(start) == prompt.count(end) == 1  # 只在标记的要求里
+    assert p._global_store.read() == "短" * 500 + "\n"
+    assert _precompact(p._global_store).read_text(encoding="utf-8") == note
+    print("ok: note that holds the marks is compacted")
 
 
 def test_compact_says_when_the_note_is_still_over_the_limit() -> None:
     """压完仍超限时不能只说「压缩完成」：要说清是没压动，还是只压短了一些。"""
     import asyncio
 
-    for answer, said in (("抱歉，我无法处理这个请求。", "内容未改动"), ("短" * 1500, "只压短了一些")):
+    for answer, said in (("抱歉，我无法处理这个请求。", "内容未改动"), (_polish_answer("短" * 1500), "只压短了一些")):
         p, _ = _plugin_with_llm("记" * 2000, [answer])
         p._size_limit = 1000
         message = asyncio.run(p.compact_instructions())["content"]
@@ -784,7 +816,7 @@ def test_rewrite_over_the_limit_keeps_the_note_before_it() -> None:
 
         async def generate(**kwargs: object) -> dict[str, object]:
             if "原始工具参数" not in str(kwargs["prompt"]):
-                return {"success": True, "response": compacted}
+                return {"success": True, "response": _polish_answer(compacted)}
             for _ in range(1000):  # polish_last：等压缩先写完
                 if not polish_last or store.read() != new + "\n":
                     break
@@ -1032,7 +1064,9 @@ def main() -> None:
     test_unusable_chat_folder_keeps_the_memory()
     test_unreachable_note_is_a_read_error()
     test_compact_keeps_the_note_before_it()
-    test_absurdly_short_compact_answer_does_not_count()
+    test_compact_answer_that_does_not_count_changes_nothing()
+    test_compact_takes_only_what_stands_between_the_marks()
+    test_note_that_holds_the_marks_is_compacted()
     test_compact_says_when_the_note_is_still_over_the_limit()
     test_rewrite_keeps_the_note_before_it()
     test_rewrite_over_the_limit_keeps_the_note_before_it()
@@ -1051,8 +1085,7 @@ def main() -> None:
     test_llm_generate_listing_failure_keeps_task_name()
     test_resolve_effective_defaults()
     test_legacy_compact_model_follows_replyer()
-    test_automatic_max_tokens_has_a_ceiling()
-    test_compact_retries_stay_under_the_ceiling()
+    test_max_tokens_is_the_configured_number_or_32768()
     test_build_rewrite_payload_excludes_host_context()
     test_empty_content_with_host_context_skips_llm()
     test_prepare_instruction_write_schedules_async_notice()
