@@ -802,6 +802,40 @@ def test_compact_next_attempt_works_on_the_result_and_keeps_the_shortest() -> No
     print("ok: compact next attempt works on the result and keeps the shortest")
 
 
+def test_compact_keeps_the_first_result_when_the_next_call_raises() -> None:
+    """接着压的那次调用抛异常（比如 RPC 超时）：已经得到的较短的一份照样写入，工具也有回话。"""
+    import asyncio
+
+    first = "甲" * 1500
+    p, _ = _plugin_with_llm("记" * 2000, [])
+    p._size_limit = 1000
+    calls: list[object] = []
+
+    async def generate(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        if len(calls) > 1:
+            raise RuntimeError("[E_TIMEOUT] 请求超时")
+        return {"success": True, "response": _polish_answer(first)}
+
+    p.ctx.llm.generate = generate
+    message = asyncio.run(p.compact_instructions())["content"]
+    assert len(calls) == 2 and p._global_store.read() == first + "\n"
+    assert "只压短了一些" in message, message
+    print("ok: compact keeps the first result when the next call raises")
+
+
+def test_compact_counts_the_final_newline() -> None:
+    """正文正好到上限时，加上结尾的换行还超一个字：接着压，不当作压好了。"""
+    import asyncio
+
+    p, requests = _plugin_with_llm("记" * 2000, [_polish_answer("甲" * 1000), _polish_answer("乙" * 900)])
+    p._size_limit = 1000
+    message = asyncio.run(p.compact_instructions())["content"]
+    assert len(requests) == 2 and p._global_store.read() == "乙" * 900 + "\n"
+    assert "压缩完成" in message, message
+    print("ok: compact counts the final newline")
+
+
 def test_failed_compact_does_not_bring_back_a_deleted_note() -> None:
     """压缩期间演化指令被删掉、压缩又没成：不把旧的那份写回去。"""
     import asyncio
@@ -1112,6 +1146,8 @@ def main() -> None:
     test_compact_takes_only_what_stands_between_the_marks()
     test_note_that_names_the_marks_or_the_end_of_thinking_is_compacted()
     test_compact_next_attempt_works_on_the_result_and_keeps_the_shortest()
+    test_compact_keeps_the_first_result_when_the_next_call_raises()
+    test_compact_counts_the_final_newline()
     test_failed_compact_does_not_bring_back_a_deleted_note()
     test_compact_says_when_the_note_is_still_over_the_limit()
     test_rewrite_keeps_the_note_before_it()

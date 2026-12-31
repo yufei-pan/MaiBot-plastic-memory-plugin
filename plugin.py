@@ -1884,13 +1884,16 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 used=len(working),
                 note=working,
             )
-            result = await self._llm_generate(
-                prompt + POLISH_MARKS_PROMPT,
-                self._compact_model,
-                temperature=self._compact_temperature,
-                max_tokens=max_tokens,
-                timeout_ms=max(self._hook_timeout_ms, self._llm_rpc_timeout_ms),
-            )
+            try:
+                result = await self._llm_generate(
+                    prompt + POLISH_MARKS_PROMPT,
+                    self._compact_model,
+                    temperature=self._compact_temperature,
+                    max_tokens=max_tokens,
+                    timeout_ms=max(self._hook_timeout_ms, self._llm_rpc_timeout_ms),
+                )
+            except Exception as exc:  # 比如 RPC 超时：前几次已经压短的那份照样留下
+                result = {"success": False, "error": repr(exc)}
             if not result.get("success"):
                 self.ctx.logger.warning(
                     "%s演化指令压缩第 %d 次 LLM 调用失败: %s",
@@ -1915,8 +1918,9 @@ class PlasticMemoryPlugin(MaiBotPlugin):
                 )
                 break
 
+            new_content += "\n"  # 写进去的那份带结尾换行，长度都按它算
             if len(new_content) < len(best):
-                best = new_content + "\n"
+                best = new_content
             working = new_content
 
             if len(new_content) <= size_limit:
