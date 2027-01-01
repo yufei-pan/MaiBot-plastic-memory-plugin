@@ -12,11 +12,11 @@ config_version = "1.6.0"
 [memory]
 # 全局演化指令的字符数上限（按字符计，不是字节）。超过后会触发 LLM 压缩。
 # size_limit = 8192
-# 全局自我演化接口存储路径；相对路径会基于插件目录解析。
+# 全局自我演化接口存储路径；相对路径从 MaiBot 的 data/plugins/com.0-hz.plastic-memory/ 算起。
 # note_file = "my_memory.md"
 # 本聊天流演化指令的字符数上限（按字符计，不是字节）。超过后会触发 LLM 压缩。
 # per_chat_size_limit = 4096
-# 本聊天流自我演化接口存放目录；相对路径会基于插件目录解析，每个聊天流对应 <stream_id>.md。
+# 本聊天流自我演化接口存放目录；相对路径从 MaiBot 的 data/plugins/com.0-hz.plastic-memory/ 算起，每个聊天流对应 <stream_id>.md。
 # per_chat_note_folder = "chat_notes"
 # 演化指令为空时是否仍然注入提示（让麦麦知道可以向接口写入指令）。
 # inject_when_empty = true

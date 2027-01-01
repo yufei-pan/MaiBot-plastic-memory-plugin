@@ -9,6 +9,7 @@
 """
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import os
@@ -483,6 +484,35 @@ def _copy_into_place(source: Path, path: Path) -> None:
     _move_into_place(temp_path, path)
 
 
+def _first_existing(places: Sequence[Path]) -> Path | None:
+    return next((path for path in places if os.path.exists(path)), None)
+
+
+# 一份演化指令旁边可能有的文件：覆盖前、压缩前、读不出的原件，以及写到一半的
+_NOTE_SIDE_FILE = r"(?:\.(?:bak|precompact|broken-[0-9a-f]+))?(?:\.tmp)?"
+
+
+def _move_file(old: Path, new: Path) -> bool:
+    """把 ``old`` 搬到 ``new``；``new`` 处已有不同的文件时以它为准，都不动，返回 False。
+
+    两处可能在不同的挂载上，不能直接改名。新的一份连同它的名字都落盘之后才删旧的：
+    哪一步被打断，都至少有一份完整的，下次再搬。
+    """
+    if not new.exists() or new.samefile(old):  # 其中一个是指向另一个的链接：换成真的文件
+        new.parent.mkdir(parents=True, exist_ok=True)
+        _copy_into_place(old, new)
+    elif new.read_bytes() != old.read_bytes():
+        return False
+    if os.name == "posix":  # Windows 打不开目录
+        folder = os.open(new.parent, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    old.unlink()
+    return True
+
+
 class NoteStore:
     """演化指令文件的读写封装。
 
@@ -560,7 +590,7 @@ class MemorySectionConfig(PluginConfigBase):
     note_file: str | None = Field(
         default=None,
         json_schema_extra={"placeholder": DEFAULT_NOTE_FILE},
-        description="全局自我演化接口存储路径；相对路径会基于插件目录解析。",
+        description="全局自我演化接口存储路径；相对路径从 MaiBot 给本插件的数据目录算起。",
     )
     per_chat_size_limit: int | None = Field(
         default=None,
@@ -570,7 +600,7 @@ class MemorySectionConfig(PluginConfigBase):
     per_chat_note_folder: str | None = Field(
         default=None,
         json_schema_extra={"placeholder": DEFAULT_PER_CHAT_NOTE_FOLDER},
-        description="本聊天流自我演化接口存放目录；相对路径会基于插件目录解析，每个聊天流对应 <stream_id>.md。",
+        description="本聊天流自我演化接口存放目录；相对路径从 MaiBot 给本插件的数据目录算起，每个聊天流对应 <stream_id>.md。",
     )
     inject_when_empty: bool | None = Field(
         default=None,
@@ -1057,7 +1087,6 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         # 配置派生缓存，on_load / on_config_update 时刷新
         self._size_limit: int = 8192
         self._per_chat_size_limit: int = 4096
-        self._per_chat_note_folder: Path = self._plugin_dir / "chat_notes"
         self._inject_when_empty: bool = True
         self._inject_to_planner: bool = True
         self._inject_to_replyer: bool = True
@@ -1122,9 +1151,9 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         self._refresh_config()
         self.ctx.logger.info(
             "演化指令插件已加载：全局演化指令=%s（上限 %d 字符），聊天流目录=%s（上限 %d 字符）",
-            self._resolve_note_path(),
+            self._global_store.path,
             self._size_limit,
-            self._per_chat_note_folder,
+            self._chat_note_folders()[0],
             self._per_chat_size_limit,
         )
 
@@ -1208,70 +1237,129 @@ class PlasticMemoryPlugin(MaiBotPlugin):
         self._refresh_paths()
 
     def _refresh_paths(self) -> None:
-        """按配置打开存储；路径没变的沿用原来的，正在进行的写入还握着它们的锁。"""
-        note_path = self._resolve_note_path()
-        if self._global_store is None or self._global_store.path != note_path:
-            self._global_store = NoteStore(note_path)
-        chat_folder = self._resolve_chat_note_folder()
-        if chat_folder != self._per_chat_note_folder:
-            self._chat_stores.clear()
-            self._per_chat_note_folder = chat_folder
-        note_path.parent.mkdir(parents=True, exist_ok=True)
+        """按配置搬好文件、打开存储。
 
-    def _resolve_path_under_plugin(self, raw: str, default: str) -> Path:
-        """解析相对/绝对路径，相对路径基于插件目录。"""
-        candidate = Path(raw or default).expanduser()
-        if candidate.is_absolute():
-            return candidate.resolve()
-        return (self._plugin_dir / candidate).resolve()
+        还是同一份演化指令的沿用原来的存储，只换路径：正在进行的写入还握着它的锁。
+        """
+        self._move_notes()
+        places = self._note_places()
+        if self._global_store is None or self._global_store.path not in [path.resolve() for path in places]:
+            self._global_store = NoteStore(places[0])
+        self._global_store.path = (_first_existing(places) or places[0]).resolve()
 
-    def _resolve_note_path(self) -> Path:
-        """解析全局演化指令文件路径。"""
-        return self._resolve_path_under_plugin(self._note_file, DEFAULT_NOTE_FILE)
+        for safe_name, store in list(self._chat_stores.items()):
+            if store.path in self._chat_note_places(safe_name):
+                store.path = self._open_chat_note(safe_name)
+            else:
+                del self._chat_stores[safe_name]
 
-    def _resolve_chat_note_folder(self) -> Path:
-        """解析本聊天流自我演化接口目录路径。"""
-        return self._resolve_path_under_plugin(self._chat_note_folder_name, DEFAULT_PER_CHAT_NOTE_FOLDER)
+    def _new_and_old(self, raw: str) -> tuple[Path, Path]:
+        """配置里的路径现在指哪里、0.4.11 及更早指哪里；绝对路径两者相同。
 
-    def _resolve_chat_note_path(self, stream_id: str) -> Path:
-        """解析单个聊天流的演化指令文件路径。"""
-        safe_name = _safe_stream_filename(stream_id)
-        return self._per_chat_note_folder / f"{safe_name}.md"
+        相对路径现在从宿主分配的数据目录算起。以前从插件目录算起，而更新插件会把那个目录整个换掉。
+        """
+        path = Path(raw).expanduser()
+        return Path(self.ctx.paths.data_dir) / path, self._plugin_dir / path
+
+    def _note_places(self) -> list[Path]:
+        """全局演化指令可能在的位置：配置的，其次是没能搬走时的旧位置。"""
+        return [path.parent.resolve() / path.name for path in self._new_and_old(self._note_file)]
+
+    def _chat_note_folders(self) -> list[Path]:
+        """聊天流演化指令可能在的目录：配置的、它的旧位置、默认的、它的旧位置。"""
+        return [
+            path.resolve()
+            for raw in (self._chat_note_folder_name, DEFAULT_PER_CHAT_NOTE_FOLDER)
+            for path in self._new_and_old(raw)
+        ]
+
+    def _chat_note_places(self, safe_name: str) -> list[Path]:
+        return [folder / f"{safe_name}.md" for folder in self._chat_note_folders()]
+
+    def _move_notes(self) -> None:
+        """先把插件目录里的演化指令都搬进数据目录，再把默认目录里的搬到配置的 ``per_chat_note_folder``。
+
+        默认目录里可能有：改配置之前写的、0.4.8 及更早忽略配置写进去的、配置的目录用不了时写的。
+        """
+        note, old_note = self._note_places()
+        configured, old_configured, default, old_default = self._chat_note_folders()
+        failed: list[str] = []
+        # 默认设置下前两对是同一对，只走一遍。配置的目录里的不往外搬：它可以是绝对路径，指着插件目录里的 chat_notes
+        chats = dict.fromkeys(((old_configured, configured), (old_default, default), (default, configured)))
+        for old, new, name in (
+            (old_note.parent, note.parent, re.escape(note.name)),
+            *((old, new, r".+\.md") for old, new in chats if old != configured),
+        ):
+            # 前面有没搬成的，默认目录里的先不归过来：里面更早的一份会抢先占住新位置，以后一直胜出
+            if old == default and failed:
+                break
+            try:
+                self._move_folder(old, new, name, failed)
+            except OSError as exc:  # 目录列不出来
+                failed.append(f"{old} → {new}（{exc}）")
+        if failed:
+            _logger.warning(
+                "有 %d 处演化指令文件没搬完，新位置还没有的照旧用原来的，下次加载插件时再搬。第一处：%s",
+                len(failed),
+                failed[0],
+            )
+
+    def _move_folder(self, old_folder: Path, new_folder: Path, name: str, failed: list[str]) -> None:
+        """搬走 ``old_folder`` 里文件名合乎 ``name`` 的演化指令和它们旁边的 ``.bak`` 等；搬空的目录删掉。"""
+        if not old_folder.is_dir():
+            return
+        # 写法不同也可能是同一个目录（macOS 不分大小写）：那里的文件搬给自己就没了
+        if new_folder.exists() and old_folder.samefile(new_folder):
+            return
+        pattern = re.compile(f"({name}){_NOTE_SIDE_FILE}")
+        global_note = self._note_places()[0]
+        staying: set[str] = set()
+        moved = 0
+        # 排序后演化指令总在它的 .bak 等之前：它没搬成，旁边的也留下
+        for old in sorted(old_folder.iterdir()):
+            match = pattern.fullmatch(old.name)
+            # 全局演化指令也可以配置在聊天流目录里：它已经在自己的位置上
+            if not match or match[1] in staying or old_folder / match[1] == global_note:
+                continue
+            new = new_folder / old.name
+            try:
+                if _move_file(old, new):
+                    moved += 1
+                    continue
+                _logger.warning("%s 与 %s 内容不同，使用前者；后者原样留着，需要的内容请手动合并", new, old)
+            except OSError as exc:
+                failed.append(f"{old} → {new}（{exc}）")
+            staying.add(old.name)
+        if moved:
+            _logger.info("已把 %d 个演化指令文件从 %s 搬到 %s", moved, old_folder, new_folder)
+        if self._plugin_dir in old_folder.parents:
+            with contextlib.suppress(OSError):  # 里面还有别的文件
+                os.removedirs(old_folder)
 
     def _get_chat_store(self, stream_id: str) -> NoteStore:
-        """获取（或懒创建）指定聊天流的演化指令存储。
-
-        配置的目录用不了时仍用默认目录里的文件，记忆照读照写；目录修好、重启之后再搬过去。
-        """
+        """获取（或懒创建）指定聊天流的演化指令存储。"""
         safe_name = _safe_stream_filename(stream_id)
         store = self._chat_stores.get(safe_name)
-        if store is not None:
-            return store
-        path = self._resolve_chat_note_path(stream_id)
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self._adopt_default_chat_note(path)
-        except OSError as exc:
-            fallback = self._resolve_path_under_plugin("", DEFAULT_PER_CHAT_NOTE_FOLDER) / path.name
-            _logger.warning("per_chat_note_folder %s 用不了（%s），本聊天流演化指令仍用 %s", path.parent, exc, fallback)
-            path = fallback
-        store = NoteStore(path)
-        self._chat_stores[safe_name] = store
+        if store is None:
+            store = NoteStore(self._open_chat_note(safe_name))
+            self._chat_stores[safe_name] = store
         return store
 
-    def _adopt_default_chat_note(self, path: Path) -> None:
-        """0.4.8 及更早每次启动都忽略自定义目录，写进了默认目录：第一次用到时搬过来。"""
-        default_folder = self._resolve_path_under_plugin("", DEFAULT_PER_CHAT_NOTE_FOLDER)
-        old = default_folder / path.name
-        if old == path or not old.exists():
-            return
-        if path.exists():
-            _logger.warning("%s 与 %s 都有演化指令，使用前者；后者原样留着，需要的内容请手动合并", path, old)
-            return
-        # 自定义目录可能在另一个挂载上，不能直接改名
-        _copy_into_place(old, path)
-        old.unlink()
-        _logger.info("已把演化指令 %s 搬到 %s", old, path)
+    def _open_chat_note(self, safe_name: str) -> Path:
+        """已有的那份；还没有时放进配置的目录，目录建不出来就放进默认目录，修好、重启之后再搬过去。"""
+        places = self._chat_note_places(safe_name)
+        path = _first_existing(places)
+        if path is not None:
+            return path
+        configured, _, default, _ = places
+        try:
+            configured.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            _logger.warning(
+                "per_chat_note_folder %s 用不了（%s），本聊天流演化指令改用 %s", configured.parent, exc, default
+            )
+            return default
+        return configured
 
     def _resolve_target(
         self,

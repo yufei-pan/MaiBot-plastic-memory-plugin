@@ -43,11 +43,16 @@ MaiBot 的记忆系统没法让麦麦在运行时反向改写自身——写一�
 
 ## 安装
 
-1. 把本仓库放到 MaiBot 的 `plugins/` 目录，例如 `plugins/MaiBot-plastic-memory-plugin/`
+1. 把本仓库放到 MaiBot 的 `plugins/` 目录，例如 `plugins/MaiBot-plastic-memory-plugin/`（MaiBot 1.4.0 起新装的，还有在 WebUI 里新建的 Bot，是 `bots/<编号>/plugins/`）
 2. 启动 MaiBot，插件会自动加载
 3. 也可在 WebUI → 插件管理 里启用、改配置
 
 除 `maibot-plugin-sdk` 外无其他第三方依赖。
+
+> [!WARNING]
+> 从 0.4.11 及更早版本升级前，先把插件目录里的 `my_memory.md`（连同 `my_memory.md.bak` 等）和 `chat_notes/` 复制一份到插件目录外面（`note_file`、`per_chat_note_folder` 改过的，它们指的文件和目录也要一起复制）。上传 ZIP 或从 Git 仓库覆盖安装、先卸载再安装、自己换掉插件目录，还有在 WebUI 里更新没有 `.git` 的插件目录，都可能在新版本启动之前就把旧目录删掉或换掉，新版本来不及搬。旧目录还在原处的，新版本第一次启动时自动搬过去，复制的那份就用不上了。
+>
+> 更新后演化指令不见了的：停下 MaiBot；更新后新写的还想要，就先另存一份。再把复制的那份放进 `data/plugins/com.0-hz.plastic-memory/`（`note_file`、`per_chat_note_folder` 改过的，放到启动日志里写的位置，名字也照那里的），盖掉同名的，然后启动。这个目录的完整路径看启动日志「演化指令插件已加载」那一行：MaiBot 1.4.0 起新装的，还有在 WebUI 里新建的 Bot，`plugins/` 和 `data/` 在每个 Bot 自己的 `bots/<编号>/` 下面。用官方 Docker Compose 部署的，日志里的 `/MaiMBot/plugins/` 在宿主机上是 `data/MaiMBot/plugins/`，`/MaiMBot/data/plugins/` 是 `data/MaiMBot-plugin-data/`，`/MaiMBot/bots/` 是 `data/MaiMBot-bots/`。没有先复制的，看看插件目录旁边的 `.update_backups/` 里有没有旧目录；ZIP 覆盖和卸载不留旧目录。
 
 ---
 
@@ -135,9 +140,9 @@ max_rewrite_attempts = 3
 #### 存储与上限
 
 **`size_limit`** — 全局演化指令字符上限（按字符计，非字节）。默认 `8192`  
-**`note_file`** — 全局自我演化接口存储路径；相对路径基于插件目录。默认 `my_memory.md`  
+**`note_file`** — 全局自我演化接口存储路径；相对路径从 MaiBot 的 `data/plugins/com.0-hz.plastic-memory/` 算起，绝对路径原样使用。默认 `my_memory.md`  
 **`per_chat_size_limit`** — 本聊天流演化指令字符上限。默认 `4096`  
-**`per_chat_note_folder`** — 本聊天流自我演化接口目录；每流一个 `<stream_id>.md`。默认 `chat_notes`。改成别的目录后，默认目录里已有的演化指令会在对应聊天流第一次用到时搬过去；两边都有时使用你配置的目录，另一份原样留着，日志里会写明。配置的目录用不了时（建不出来，或只读、写满而搬不进去），该聊天流仍用默认目录里的演化指令，日志里会写明；目录修好后重启插件即可
+**`per_chat_note_folder`** — 本聊天流自我演化接口目录；每流一个 `<stream_id>.md`；相对路径的算法同上。默认 `chat_notes`。改成别的目录后，默认目录里已有的演化指令会一次搬过去；两边都有而内容不同时使用你配置的目录，另一份原样留着，日志里会写明。从自定义目录再改到别处（包括改回默认）时不会跟着搬，请停下 MaiBot 自己把文件移过去。配置的目录用不了时（建不出来，或只读、写满而搬不进去），仍用默认目录里的演化指令，日志里会写明；目录修好后重启插件即可
 
 #### 注入
 
@@ -196,10 +201,18 @@ max_rewrite_attempts = 3
 
 > **演化指令存在哪？**
 
-- 全局：`my_memory.md`（可用 `note_file` 改路径）
-- 本聊天流：`chat_notes/` 下，每个聊天流一个文件
+在 MaiBot 的数据目录 `data/plugins/com.0-hz.plastic-memory/` 里（完整路径见启动日志「演化指令插件已加载」那一行），更新或重装插件不会动它：
 
-以上文件已在 `.gitignore` 中，不会进版本库。
+- 全局：`my_memory.md`（可用 `note_file` 改路径）
+- 本聊天流：`chat_notes/` 下，每个聊天流一个文件（可用 `per_chat_note_folder` 改目录）
+
+可以直接用编辑器修改，存成 UTF-8，下一次请求就会用上。
+
+0.4.11 及更早放在插件目录里，新版本第一次启动时连同 `.bak` 等一起搬过去。两边都有而内容不同时使用数据目录里的，插件目录里的那份原样留着；搬不过去时照旧用插件目录里的，下次启动再搬。两种情况日志里都会写明。
+
+> **想换回 0.4.11 或更早的版本？**
+
+先把插件换成旧版本，再停下 MaiBot，把 `data/plugins/com.0-hz.plastic-memory/` 里的全部文件（连同 `.bak` 等）移回插件目录，同名的覆盖掉（`note_file`、`per_chat_note_folder` 改过、设置又跟着旧目录没了的，先填回去），再启动：旧版本只在那里找。先移文件的话，新版本一启动又会搬走。
 
 > **演化指令被改坏了，怎么找回？**
 

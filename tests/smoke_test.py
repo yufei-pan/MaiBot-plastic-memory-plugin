@@ -665,6 +665,7 @@ def _plugin_with_llm(note: str, answers: list[str]):
     inst = plastic_plugin.PlasticMemoryPlugin()
     inst._set_context(
         SimpleNamespace(
+            paths=SimpleNamespace(data_dir=None),
             logger=logging.getLogger("plugin.com.0-hz.plastic-memory"),
             config=SimpleNamespace(get=config_get),
             llm=SimpleNamespace(generate=generate, get_available_models=get_available_models),
@@ -1011,83 +1012,382 @@ def test_text_that_holds_the_marks_is_not_polished() -> None:
     print("ok: text that holds the marks is not polished")
 
 
-def _set_chat_folder(plugin: plastic_plugin.PlasticMemoryPlugin, folder: str) -> None:
+def _configure(plugin: plastic_plugin.PlasticMemoryPlugin, **memory: str) -> None:
     plugin.set_plugin_config(
-        {
-            "plugin": {"config_version": plastic_plugin.CURRENT_CONFIG_VERSION},
-            "memory": {"per_chat_note_folder": folder},
-        }
+        {"plugin": {"config_version": plastic_plugin.CURRENT_CONFIG_VERSION}, "memory": memory}
     )
 
 
-def _loaded_plugin(plugin_dir: Path, chat_folder: str) -> plastic_plugin.PlasticMemoryPlugin:
-    """插件目录换成临时目录，并按 ``per_chat_note_folder = chat_folder`` 走一遍真正的加载。"""
+def _host() -> tuple[Path, Path]:
+    """临时的宿主目录，返回其中的插件目录与数据目录。"""
+    import tempfile
+
+    root = Path(tempfile.mkdtemp(prefix="pm-host-")).resolve()
+    code = root / "plugins" / "plastic"
+    data = root / "data" / "plugins" / "com.0-hz.plastic-memory"
+    code.mkdir(parents=True)
+    data.mkdir(parents=True)
+    (code / "plugin.py").write_text("", encoding="utf-8")
+    return code, data
+
+
+def _loaded_plugin(code: Path, data: Path, **memory: str) -> plastic_plugin.PlasticMemoryPlugin:
+    """插件目录与数据目录换成临时的，按 ``[memory]`` 的设置走一遍真正的加载。"""
     import asyncio
 
     p, _ = _plugin_with_llm("", ["整理后"])
-    p._plugin_dir = plugin_dir
+    p.ctx.paths.data_dir = data
+    p._plugin_dir = code
     p._global_store = None
-    _set_chat_folder(p, chat_folder)
+    _configure(p, **memory)
     asyncio.run(p.on_load())
     return p
 
 
-def test_configured_chat_folder_counts_from_the_start() -> None:
-    """自定义目录从加载起就生效；以前写进默认目录的搬过去，两边都有时都不动并记日志。"""
-    import asyncio
-    import tempfile
+def _write_files(folder: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text, encoding="utf-8")
 
-    plugin_dir = Path(tempfile.mkdtemp(prefix="pm-folder-"))
-    default = plugin_dir / "chat_notes"
-    default.mkdir()
-    (default / "chat-1.md").write_text("默认目录里的记忆\n", encoding="utf-8")
-    (default / "chat-2.md").write_text("旧的一份\n", encoding="utf-8")
-    custom = plugin_dir / "elsewhere" / "notes"
-    custom.mkdir(parents=True)
-    (custom / "chat-2.md").write_text("新的一份\n", encoding="utf-8")
 
+def _files(folder: Path) -> dict[str, str]:
+    return {
+        str(path.relative_to(folder)): path.read_text(encoding="utf-8", errors="replace")
+        for path in folder.rglob("*")
+        if path.is_file()
+    }
+
+
+_OLD_NOTES = {
+    "my_memory.md": "全局的记忆\n",
+    "my_memory.md.bak": "覆盖之前\n",
+    "my_memory.md.precompact": "压缩之前\n",
+    "my_memory.md.broken-0a1b2c3d": "读不出的原件\n",
+    "chat_notes/chat-1.md": "一号聊天\n",
+    "chat_notes/chat-1.md.bak": "一号聊天覆盖之前\n",
+    "chat_notes/chat-2.md": "二号聊天\n",
+    "chat_notes/chat-2.md.tmp": "写到一半",
+}
+
+
+def test_notes_move_into_the_data_folder_at_load() -> None:
+    """第一次加载就把插件目录里的演化指令连同旁边的文件全搬进数据目录，空目录删掉；再加载一次什么也不变。"""
+    code, data = _host()
+    _write_files(code, {**_OLD_NOTES, "README.md": "说明"})
+    for _ in range(2):
+        with _captured_log() as lines:
+            p = _loaded_plugin(code, data)
+        assert _files(code) == {"plugin.py": "", "README.md": "说明"}
+        assert not (code / "chat_notes").exists()
+        assert _files(data) == _OLD_NOTES
+        assert p._global_store.read() == "全局的记忆\n"
+        assert p._get_chat_store("chat-1").read() == "一号聊天\n"
+    assert not any("搬" in line for line in lines), lines
+    print("ok: notes move into the data folder at load")
+
+
+def test_custom_relative_paths_move_too() -> None:
+    """自定义的相对路径也从数据目录算起；0.4.8 及更早留在默认目录里的一起归到配置的目录。"""
+    code, data = _host()
+    _write_files(
+        code,
+        {
+            "data/memo.txt": "全局的记忆\n",
+            "data/memo.txt.bak": "覆盖之前\n",
+            "data/chats/chat-1.md": "一号聊天\n",
+            "chat_notes/chat-2.md": "二号聊天\n",
+        },
+    )
+    p = _loaded_plugin(code, data, note_file="data/memo.txt", per_chat_note_folder="data/chats")
+    assert _files(data) == {
+        "data/memo.txt": "全局的记忆\n",
+        "data/memo.txt.bak": "覆盖之前\n",
+        "data/chats/chat-1.md": "一号聊天\n",
+        "data/chats/chat-2.md": "二号聊天\n",
+    }
+    assert sorted(path.name for path in code.iterdir()) == ["plugin.py"]
+    assert p._global_store.path == data / "data" / "memo.txt"
+    assert p._get_chat_store("chat-2").path == data / "data" / "chats" / "chat-2.md"
+    print("ok: custom relative paths move too")
+
+
+def test_absolute_paths_stay() -> None:
+    """绝对路径照旧，那里的文件一个也不动；默认目录里剩下的归到配置的目录。"""
+    code, data = _host()
+    away = code.parent.parent / "away"
+    _write_files(away, {"memo.md": "全局的记忆\n", "chats/chat-1.md": "一号聊天\n"})
+    _write_files(code, {"chat_notes/chat-2.md": "二号聊天\n"})
+    p = _loaded_plugin(code, data, note_file=str(away / "memo.md"), per_chat_note_folder=str(away / "chats"))
+    assert p._global_store.path == away / "memo.md"
+    assert _files(away) == {
+        "memo.md": "全局的记忆\n",
+        "chats/chat-1.md": "一号聊天\n",
+        "chats/chat-2.md": "二号聊天\n",
+    }
+    assert _files(code) == {"plugin.py": ""} and _files(data) == {}
+    print("ok: absolute paths stay")
+
+
+def test_file_already_at_the_new_place_wins() -> None:
+    """两边都有：内容相同就删掉旧的；不同就用新位置的，旧的连同它的 .bak 留在原处，日志里一行写明两处。"""
+    code, data = _host()
+    _write_files(code, _OLD_NOTES)
+    _write_files(data, {"my_memory.md": "新位置的记忆\n", "chat_notes/chat-1.md": "一号聊天\n"})
+    for _ in range(2):
+        with _captured_log() as lines:
+            p = _loaded_plugin(code, data)
+        assert p._global_store.read() == "新位置的记忆\n"
+        assert _files(code) == {
+            "plugin.py": "",
+            **{name: text for name, text in _OLD_NOTES.items() if name.startswith("my_memory")},
+        }
+        assert _files(data) == {
+            "my_memory.md": "新位置的记忆\n",
+            **{name: text for name, text in _OLD_NOTES.items() if name.startswith("chat_notes")},
+        }
+        both = [line for line in lines if "内容不同" in line]
+        assert len(both) == 1 and str(code / "my_memory.md") in both[0] and str(data / "my_memory.md") in both[0]
+    print("ok: file already at the new place wins")
+
+
+def test_link_at_the_new_place_keeps_the_note() -> None:
+    """新位置上是指向旧文件的链接（照着警告做了链接而不是复制）：换成真的文件，不能把唯一的一份删掉。"""
+    code, data = _host()
+    notes = {"my_memory.md": "全局的记忆\n", "chat_notes/chat-1.md": "一号聊天\n"}
+    _write_files(code, notes)
+    (data / "chat_notes").mkdir()
+    for name in notes:
+        (data / name).symlink_to(code / name)
+    p = _loaded_plugin(code, data)
+    assert _files(data) == notes and _files(code) == {"plugin.py": ""}
+    assert not any(path.is_symlink() for path in data.rglob("*"))
+    assert p._global_store.read() == "全局的记忆\n"
+    assert p._get_chat_store("chat-1").read() == "一号聊天\n"
+    print("ok: link at the new place keeps the note")
+
+
+def test_differing_chat_note_is_warned_about_once() -> None:
+    """默认设置下配置的目录就是默认目录：同一对目录只走一遍，一份冲突只说一次。"""
+    code, data = _host()
+    _write_files(code, {"chat_notes/chat-1.md": "旧位置的聊天\n"})
+    _write_files(data, {"chat_notes/chat-1.md": "新位置的聊天\n"})
     with _captured_log() as lines:
-        p = _loaded_plugin(plugin_dir, "elsewhere/notes")
-        assert p._get_chat_store("chat-1").path == custom / "chat-1.md"
-        assert p._get_chat_store("chat-1").read() == "默认目录里的记忆\n"
-        assert not (default / "chat-1.md").exists()
-        assert p._get_chat_store("chat-2").read() == "新的一份\n"
-        assert (default / "chat-2.md").read_text(encoding="utf-8") == "旧的一份\n"
-        assert p._get_chat_store("chat-3").read() == ""
-    assert sum("chat-1.md" in line for line in lines) == 1
-    assert sum("chat-2.md" in line for line in lines) == 1
+        _loaded_plugin(code, data)
+    assert sum("内容不同" in line for line in lines) == 1, lines
+    print("ok: differing chat note is warned about once")
 
-    # 热更新换目录：已打开的聊天流也跟着换
-    _set_chat_folder(p, "third")
+
+def test_absolute_chat_folder_in_the_plugin_folder_stays() -> None:
+    """绝对路径指向插件目录自己的 chat_notes：那里就是配置的目录，不搬出去再搬回来。"""
+    code, data = _host()
+    _write_files(code, {"chat_notes/chat-1.md": "一号聊天\n"})
+    with _captured_log() as lines:
+        for _ in range(2):
+            _loaded_plugin(code, data, per_chat_note_folder=str(code / "chat_notes"))
+    assert not any("搬" in line for line in lines), lines
+    assert _files(code) == {"plugin.py": "", "chat_notes/chat-1.md": "一号聊天\n"} and _files(data) == {}
+    print("ok: absolute chat folder in the plugin folder stays")
+
+
+def test_move_cut_off_at_any_step_loses_nothing() -> None:
+    """搬到任何一步时进程没了：每一份至少还有一处完整的，下次加载搬完。"""
+    import os
+    from unittest.mock import patch
+
+    class Killed(BaseException):
+        """进程在这一步没了。"""
+
+    def cut_after(steps: int) -> bool:
+        """做完 ``steps`` 步、下一步做到一半时打断；返回有没有打断。"""
+        code, data = _host()
+        _write_files(code, _OLD_NOTES)
+        left = [steps]
+
+        def step(real, half=None):
+            def run(*args, **kwargs):
+                if left[0] == 0:
+                    if half:
+                        half(*args)
+                    raise Killed
+                left[0] -= 1
+                return real(*args, **kwargs)
+
+            return run
+
+        def half_copy(source: Path, target: Path) -> None:
+            target.write_bytes(source.read_bytes()[:5])
+
+        killed = False
+        with (
+            patch.object(shutil, "copy2", step(shutil.copy2, half_copy)),
+            patch.object(os, "fsync", step(os.fsync)),
+            patch.object(os, "replace", step(os.replace)),
+            patch.object(Path, "unlink", step(Path.unlink)),
+            patch.object(os, "removedirs", step(os.removedirs)),
+        ):
+            try:
+                _loaded_plugin(code, data)
+            except Killed:
+                killed = True
+        before, after = _files(code), _files(data)
+        for name, text in _OLD_NOTES.items():
+            assert text in (before.get(name), after.get(name)), (steps, name)
+        p = _loaded_plugin(code, data)
+        assert _files(data) == _OLD_NOTES and _files(code) == {"plugin.py": ""}, steps
+        assert not (code / "chat_notes").exists()
+        assert p._global_store.read() == "全局的记忆\n"
+        return killed
+
+    steps = 0
+    while cut_after(steps):
+        steps += 1
+    # 每个文件五步：复制、落盘、改名、目录落盘、删旧的；最后删空目录
+    assert steps == 5 * len(_OLD_NOTES) + 1
+    print("ok: move cut off at any step loses nothing")
+
+
+def test_failed_move_goes_on_at_the_old_place() -> None:
+    """搬不过去（新位置写不了）：照常加载，读写都在旧位置，警告只有一行；下次加载接着搬。"""
+    import asyncio
+    from unittest.mock import patch
+
+    code, data = _host()
+    _write_files(code, _OLD_NOTES)
+
+    def full(source: Path, target: Path) -> None:
+        if data in target.parents:
+            raise OSError(28, "No space left on device")
+        real_copy(source, target)
+
+    real_copy = shutil.copy2
+    with patch.object(shutil, "copy2", full), _captured_log() as lines:
+        p = _loaded_plugin(code, data)
+        p._llm_rewrite_writes = False
+        result = asyncio.run(p._inject({"messages": [], "stream_id": "chat-1"}, p._injection_template))
+        asyncio.run(p.append_instruction(content="新的一条"))
+        asyncio.run(p.rewrite_instruction(content="换掉的一条", scope="stream", stream_id="chat-1"))
+    injected = result["modified_kwargs"]["messages"][0]["content"]
+    assert "全局的记忆" in injected and "一号聊天" in injected
+    assert sum("没搬完" in line for line in lines) == 1, lines
+    assert _files(data) == {}
+    now = {
+        **_OLD_NOTES,
+        "my_memory.md": "全局的记忆\n新的一条\n",
+        "chat_notes/chat-1.md": "换掉的一条\n",
+        "chat_notes/chat-1.md.bak": "一号聊天\n",
+    }
+    assert _files(code) == {"plugin.py": "", **now}
+
+    # 数据目录整个用不了时也照常加载
+    broken = code.parent.parent / "broken"
+    broken.write_text("", encoding="utf-8")
+    assert _loaded_plugin(code, broken)._global_store.read() == "全局的记忆\n新的一条\n"
+    with patch.object(Path, "iterdir", side_effect=PermissionError("列不出来")):
+        assert _loaded_plugin(code, data)._get_chat_store("chat-1").read() == "换掉的一条\n"
+
+    # 改设置时已经搬得过去了：打开着的存储跟着换位置，正在写的还握着同一把锁
+    store, chat_store = p._global_store, p._get_chat_store("chat-1")
     asyncio.run(p.on_config_update("self", {}, "1"))
-    assert p._get_chat_store("chat-3").path == plugin_dir / "third" / "chat-3.md"
-    print("ok: configured chat folder counts from the start")
+    assert _files(data) == now and _files(code) == {"plugin.py": ""}
+    assert p._global_store is store and store.path == data / "my_memory.md"
+    assert p._get_chat_store("chat-1") is chat_store and chat_store.read() == "换掉的一条\n"
+    print("ok: failed move goes on at the old place")
+
+
+def test_failed_copy_does_not_let_an_older_default_note_win() -> None:
+    """配置目录里现在的那份一次没搬成：默认目录里更早的那份不能抢先占住新位置。"""
+    from unittest.mock import patch
+
+    code, data = _host()
+    _write_files(code, {"chats/chat-1.md": "现在的记忆\n", "chat_notes/chat-1.md": "更早的记忆\n"})
+    real_copy = shutil.copy2
+
+    def fail_once(source: Path, target: Path) -> None:
+        if source.parent == code / "chats":
+            raise OSError(28, "No space left on device")
+        real_copy(source, target)
+
+    with patch.object(shutil, "copy2", fail_once), _captured_log() as lines:
+        p = _loaded_plugin(code, data, per_chat_note_folder="chats")
+    assert p._get_chat_store("chat-1").read() == "现在的记忆\n"
+    assert sum("没搬完" in line for line in lines) == 1, lines
+    p = _loaded_plugin(code, data, per_chat_note_folder="chats")
+    assert p._get_chat_store("chat-1").read() == "现在的记忆\n"
+    print("ok: failed copy does not let an older default note win")
+
+
+def test_changed_chat_folder_takes_the_default_notes_along() -> None:
+    """运行中改了 per_chat_note_folder：默认目录里的一次搬过去，已打开的聊天流跟着换；全局的那份不动。"""
+    import asyncio
+
+    code, data = _host()
+    _write_files(data, {"chat_notes/global.md": "全局的记忆\n", "chat_notes/chat-1.md": "一号聊天\n"})
+    _write_files(data, {"third/chat-3.md": "三号聊天\n"})
+    p = _loaded_plugin(code, data, note_file="chat_notes/global.md")
+    store = p._get_chat_store("chat-1")
+    assert p._get_chat_store("chat-3").read() == ""
+    bare = p._get_chat_store("chat-4")  # 改设置前打开过、还没有演化指令的聊天流
+
+    _configure(p, note_file="chat_notes/global.md", per_chat_note_folder="third")
+    asyncio.run(p.on_config_update("self", {}, "1"))
+    assert _files(data) == {
+        "chat_notes/global.md": "全局的记忆\n",
+        "third/chat-1.md": "一号聊天\n",
+        "third/chat-3.md": "三号聊天\n",
+    }
+    assert p._global_store.read() == "全局的记忆\n"
+    assert p._get_chat_store("chat-1") is store and store.read() == "一号聊天\n"
+    assert p._get_chat_store("chat-3").read() == "三号聊天\n"
+    assert p._get_chat_store("chat-4") is bare and bare.path == data / "third" / "chat-4.md"
+    bare.write("四号聊天\n")
+    assert _files(data / "third")["chat-4.md"] == "四号聊天\n" and "chat-4.md" not in _files(data / "chat_notes")
+    print("ok: changed chat folder takes the default notes along")
+
+
+def test_two_names_of_one_folder_lose_nothing() -> None:
+    """配置的目录与默认目录其实是同一个（macOS 不分大小写、挂载了两次）：不能当成两份删掉一份。"""
+    import os
+    from unittest.mock import patch
+
+    code, data = _host()
+    _write_files(data, {"chat_notes/chat-1.md": "一号聊天\n"})
+    # 用链接代替，解析路径时不展开它
+    (data / "Chat_Notes").symlink_to(data / "chat_notes")
+    with patch.object(Path, "resolve", lambda self, strict=False: Path(os.path.abspath(self))):
+        p = _loaded_plugin(code, data, per_chat_note_folder="Chat_Notes")
+        assert p._get_chat_store("chat-1").read() == "一号聊天\n"
+    print("ok: two names of one folder lose nothing")
 
 
 def test_unusable_chat_folder_keeps_the_memory() -> None:
     """自定义目录用不了时照常加载、照常注入全局与本聊天流的演化指令，写入落在默认目录。"""
     import asyncio
-    import tempfile
 
     # "blocked" 是个文件，建不出目录；"/proc" 目录在，但搬不进文件
     for folder in ("blocked", "blocked/notes", "/proc"):
-        plugin_dir = Path(tempfile.mkdtemp(prefix="pm-unusable-"))
-        (plugin_dir / "blocked").write_text("", encoding="utf-8")
-        old = plugin_dir / "chat_notes" / "chat-1.md"
-        old.parent.mkdir()
-        old.write_text("默认目录里的记忆\n", encoding="utf-8")
+        code, data = _host()
+        _write_files(data, {"blocked": ""})
+        _write_files(code, {"chat_notes/chat-1.md": "默认目录里的记忆\n"})
 
         with _captured_log() as lines:
-            p = _loaded_plugin(plugin_dir, folder)
+            p = _loaded_plugin(code, data, per_chat_note_folder=folder)
             p._llm_rewrite_writes = False
             p._global_store.write("全局的记忆\n")
             result = asyncio.run(p._inject({"messages": [], "stream_id": "chat-1"}, p._injection_template))
             asyncio.run(p.append_instruction(content="新的一条", scope="stream", stream_id="chat-1"))
+        assert sum("没搬完" in line for line in lines) == 1, lines
 
         injected = result["modified_kwargs"]["messages"][0]["content"]
         assert "全局的记忆" in injected and "默认目录里的记忆" in injected
-        assert old.read_text(encoding="utf-8") == "默认目录里的记忆\n新的一条\n"
-        assert sum("per_chat_note_folder" in line for line in lines) == 1
+        assert _files(code) == {"plugin.py": ""}
+        if folder != "/proc":  # 还没有演化指令的聊天流也有地方写
+            asyncio.run(p.append_instruction(content="第一条", scope="stream", stream_id="chat-2"))
+            assert (data / "chat_notes" / "chat-2.md").read_text(encoding="utf-8") == "第一条\n"
+        assert (data / "chat_notes" / "chat-1.md").read_text(encoding="utf-8") == "默认目录里的记忆\n新的一条\n"
+
+    # 目录修好后再加载：搬过去
+    _loaded_plugin(code, data, per_chat_note_folder="fixed")
+    assert _files(data / "fixed") == {"chat-1.md": "默认目录里的记忆\n新的一条\n"}
     print("ok: unusable chat folder keeps the memory")
 
 
@@ -1138,7 +1438,18 @@ def main() -> None:
     test_plugin_importable()
     test_tool_texts_promise_only_declared_parameters()
     test_polish_replaces_the_appended_piece()
-    test_configured_chat_folder_counts_from_the_start()
+    test_notes_move_into_the_data_folder_at_load()
+    test_custom_relative_paths_move_too()
+    test_absolute_paths_stay()
+    test_file_already_at_the_new_place_wins()
+    test_link_at_the_new_place_keeps_the_note()
+    test_differing_chat_note_is_warned_about_once()
+    test_absolute_chat_folder_in_the_plugin_folder_stays()
+    test_move_cut_off_at_any_step_loses_nothing()
+    test_failed_move_goes_on_at_the_old_place()
+    test_failed_copy_does_not_let_an_older_default_note_win()
+    test_changed_chat_folder_takes_the_default_notes_along()
+    test_two_names_of_one_folder_lose_nothing()
     test_unusable_chat_folder_keeps_the_memory()
     test_unreachable_note_is_a_read_error()
     test_compact_keeps_the_note_before_it()
